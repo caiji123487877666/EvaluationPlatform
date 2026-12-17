@@ -2,7 +2,6 @@
 
 通过环境变量让 db.py 用 sqlite，worker/storage/llm 用 monkeypatch 替换掉。
 """
-import asyncio
 import os
 
 import pytest
@@ -11,17 +10,33 @@ import pytest_asyncio
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 os.environ.setdefault("API_TOKEN", "test-token")
-os.environ.setdefault("MASTER_KEY", "faketestkey000000000000000000")
+# 必须是合法的 Fernet 密钥，否则一旦测试涉及端点密钥加解密就会失败
+os.environ.setdefault("MASTER_KEY", "dGVzdC1tYXN0ZXIta2V5LWZvci11bml0LXRlc3RzISE=")
 
 # 模块导入顺序：先设 env 再 import app
 from app.db import Base, SessionLocal, engine  # noqa: E402
 
 
-@pytest.fixture(scope="session")
-def event_loop():
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
+# 入队记录：测试可以断言 Worker / 任务服务入队了哪些作业
+enqueued: list[tuple] = []
+
+
+class _FakeQueue:
+    async def enqueue_job(self, *a, **kw):
+        enqueued.append(a)
+        return None
+
+    async def close(self):
+        pass
+
+
+async def _fake_queue():
+    return _FakeQueue()
+
+
+@pytest.fixture
+def jobs():
+    return enqueued
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -34,18 +49,10 @@ async def fake_redis(monkeypatch):
 
     monkeypatch.setattr(queue, "raw_redis", lambda: fr)
 
-    class _FakeQueue:
-        async def enqueue_job(self, *a, **kw):
-            return None
-        async def close(self):
-            pass
-
-    async def _fake_queue():
-        return _FakeQueue()
-
     monkeypatch.setattr(queue, "get_queue", _fake_queue)
+    enqueued.clear()
     yield fr
-    await fr.close()
+    await fr.aclose()
 
 
 @pytest_asyncio.fixture(scope="session", autouse=True)

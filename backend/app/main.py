@@ -1,12 +1,14 @@
 """FastAPI 应用入口。"""
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api import api_router
-from app.config import validate_startup
+from app.config import get_settings, validate_startup
 
 logging.basicConfig(
     level=logging.INFO,
@@ -45,3 +47,30 @@ async def healthz():
 
 
 app.include_router(api_router)
+
+
+def _mount_frontend(application: FastAPI) -> None:
+    """前端构建产物存在时，由 API 进程直接提供控制台页面（单服务部署，免跨域）。
+
+    /assets 下是带哈希的静态文件；其余非 /api 路径都回落到 index.html，交给前端路由。
+    """
+    dist = Path(get_settings().frontend_dist)
+    index = dist / "index.html"
+    if not index.is_file():
+        logger.info("未找到前端构建产物 %s，只提供 API", dist)
+        return
+    if (dist / "assets").is_dir():
+        application.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+    @application.get("/{full_path:path}", include_in_schema=False)
+    async def spa(full_path: str):
+        if full_path.startswith("api/"):
+            return JSONResponse(status_code=404, content={"error": {
+                "code": "NOT_FOUND", "message": f"接口不存在: /{full_path}"}})
+        candidate = (dist / full_path).resolve()
+        if full_path and candidate.is_file() and dist.resolve() in candidate.parents:
+            return FileResponse(candidate)  # favicon 等根目录静态文件
+        return FileResponse(index)
+
+
+_mount_frontend(app)

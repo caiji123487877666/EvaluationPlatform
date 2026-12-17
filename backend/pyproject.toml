@@ -20,10 +20,11 @@ dependencies = [
     "jsonschema>=4.22",
     "typer>=0.12",
     "rich>=13.7",
+    "pyjwt>=2.8",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5"]
+dev = ["pytest>=8", "pytest-asyncio>=1.0", "fakeredis>=2.20", "aiosqlite>=0.20", "ruff>=0.5"]
 
 [project.scripts]
 evalctl = "app.cli:app"
@@ -41,4 +42,8 @@ target-version = "py311"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# 建库 fixture 与所有测试共用一个事件循环：asyncpg 连接绑定事件循环，
+# 否则连接池复用会报 "attached to a different loop"（sqlite 下不会暴露）
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]

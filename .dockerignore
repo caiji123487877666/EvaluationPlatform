@@ -1,0 +1,12 @@
+# 构建上下文是仓库根目录，排除大目录与本地产物
+.git
+.venv
+**/__pycache__
+**/.pytest_cache
+**/node_modules
+frontend/dist
+frontend/openapi.json
+.env
+.screenshots
+.trae-html-share-packages
+llm-eval-platform-proposal

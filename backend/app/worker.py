@@ -1,4 +1,4 @@
-﻿"""arq Worker：生成 → 评分 → 聚合 三阶段流水线。
+"""arq Worker：生成 → 评分 → 聚合 三阶段流水线。
 
 - 阶段一（生成）：按分片并发推理，原始输出落盘 MinIO，失败样本也落账（error 字段）；
 - 阶段二（评分）：复用落盘输出（rescore 场景零重复推理），规则一票否决先行；
@@ -9,20 +9,21 @@
 - (task_id, sample_id, run_index) / (generation_id, grader_id) 唯一约束 + 先查后写，
   arq 超时重放时幂等，不重复计入；
 - 分片（150 条/片）入队，避免万级样本一次性创建协程；
-- 限流（RateLimited）与真正的推理失败区分处理，前者是基础设施问题不计入失败率；
-- 分片全部完成用 DB 判断（生成记录数 == 总调用数），而非 Redis INCR 计数（计数可能重复）；
+- 限流（RateLimited）不是模型失败：不计失败率、聚合不记 0，汇总时删掉限流记录并延迟重排分片，
+  超过 MAX_RATE_LIMIT_RETRIES 轮则暂停等人工 resume；
+- 分片全部完成后由唯一的汇总者（SET NX）以 DB 记录数核对完整性，记录不全不进入评分；
+- 每轮生成开始前（新任务 / resume / 限流重试）清掉上一轮的分片完成标记，见 sampling.py；
 - 评分入队前 SET NX 加锁，避免重入时重复触发评分。
 """
 import asyncio
 import logging
-import random
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app import storage
-from app.aggregation import aggregate_per_sample, per_grader_run_variance
+from app.aggregation import RATE_LIMITED_PREFIX, load_task_scores, per_grader_run_variance
 from app.config import get_settings
 from app.db import SessionLocal
 from app.graders import build_grader
@@ -30,13 +31,15 @@ from app.llm import LLMClient, RateLimited
 from app.models import EvalResult, EvalTask, Generation, ModelEndpoint, Report, Sample
 from app import queue
 from app.security import decrypt_secret
+from app.sampling import SHARD_SIZE, load_samples, prepare_generation_round
 from app.stats import bootstrap_ci
 
 logger = logging.getLogger("eval-worker")
 
 BATCH_SIZE = 50
-SHARD_SIZE = 150  # 每个生成分片的样本数
-MAX_FAILURE_RATIO = 0.2  # 推理失败率超过 20% 直接判任务失败
+MAX_FAILURE_RATIO = 0.2  # 推理失败率超过 20% 直接判任务失败（限流不算）
+MAX_RATE_LIMIT_RETRIES = 3  # 限流自动重试轮数，超过则暂停等人工 resume
+RATE_LIMIT_RETRY_DELAY_S = 60  # 限流重试延迟，等下一个限流窗口
 
 
 async def _get_task(session, task_id) -> EvalTask:
@@ -79,27 +82,10 @@ async def _is_cancelled(task_id: str) -> bool:
     return await queue.raw_redis().get(f"task:{task_id}:status") == "cancelled"
 
 
-async def _load_samples(session, snap: dict) -> list[Sample]:
-    """确定性样本顺序：order_by 主键，冒烟层在同一有序序列上定种子抽样。
-
-    PG 不保证无序查询的返回顺序；没有 order_by 时，即使随机种子固定，
-    基线与候选也可能抽到不同子集，门禁比较就失真了。
-    """
-    samples = (await session.execute(
-        select(Sample).where(Sample.version_id == snap["dataset_version_id"])
-        .order_by(Sample.id))).scalars().all()
-    settings = get_settings()
-    if snap["tier"] == "smoke" and len(samples) > settings.smoke_sample_size:
-        rng = random.Random(42)
-        samples = sorted(rng.sample(samples, settings.smoke_sample_size),
-                         key=lambda s: s.id)
-    return samples
-
-
 # ---------- 阶段一：生成（分片） ----------
 
 async def run_generation(ctx: dict, task_id: str) -> str:
-    """入口：加载样本、切分片、入队 run_generation_shard。"""
+    """入口：加载样本、写分片计划、入队 run_generation_shard。"""
     try:
         async with SessionLocal() as session:
             task = await _get_task(session, task_id)
@@ -108,54 +94,46 @@ async def run_generation(ctx: dict, task_id: str) -> str:
             snap = task.config_snapshot
             task.status, task.phase = "running", "generate"
             await session.commit()
-            samples = await _load_samples(session, snap)
+            samples = await load_samples(session, snap)
 
-        total = len(samples) * snap["n_runs"]
-        n_shards = max(1, (len(samples) + SHARD_SIZE - 1) // SHARD_SIZE)
         redis = queue.raw_redis()
-        await redis.set(f"task:{task_id}:gen_total", total, ex=86400)
-        await redis.set(f"task:{task_id}:shards_total", n_shards, ex=86400)
-        await redis.set(f"task:{task_id}:tokens", 0, ex=86400)
-
-        arq_queue = await queue.get_queue()
-        for idx in range(n_shards):
-            await arq_queue.enqueue_job("run_generation_shard", task_id, idx)
-        logger.info("task=%s 生成阶段入队 %d 个分片，共 %d 次调用", task_id, n_shards, total)
+        await redis.delete(f"task:{task_id}:rl_retries")
+        n_shards = await prepare_generation_round(redis, task_id, len(samples), snap["n_runs"],
+                                                  reset_tokens=True)
+        await _enqueue_shards(task_id, n_shards)
+        logger.info("task=%s 生成阶段入队 %d 个分片，共 %d 次调用",
+                    task_id, n_shards, len(samples) * snap["n_runs"])
         return f"shards-enqueued:{n_shards}"
     except Exception as exc:
         return await _fail_task(task_id, "generate", exc)
 
 
-async def run_generation_shard(ctx: dict, task_id: str, shard_idx: int) -> str:
-    """生成一个分片：先查已存在的 (sample_id, run_index) 跳过，重放幂等。
+async def _enqueue_shards(task_id: str, n_shards: int, defer_s: float = 0) -> None:
+    arq_queue = await queue.get_queue()
+    kwargs = {"_defer_by": defer_s} if defer_s else {}
+    for idx in range(n_shards):
+        await arq_queue.enqueue_job("run_generation_shard", task_id, idx, **kwargs)
 
-    完成后不再靠 Redis INCR 判断全部结束，而是查 DB 的生成记录数。
-    """
+
+async def run_generation_shard(ctx: dict, task_id: str, shard_idx: int) -> str:
+    """生成一个分片：已落账的 (sample_id, run_index) 跳过，重放幂等。"""
     try:
         settings = get_settings()
         async with SessionLocal() as session:
             task = await _get_task(session, task_id)
-            if task.status == "cancelled":
-                return "cancelled"
+            if task.status in ("cancelled", "failed"):
+                return task.status
             snap = task.config_snapshot
-            samples = await _load_samples(session, snap)
+            samples = await load_samples(session, snap)
             endpoint = await session.get(ModelEndpoint, snap["endpoint"]["id"])
             if endpoint is None:
                 raise RuntimeError(f"模型端点不存在: {snap['endpoint']['id']}")
             api_key = decrypt_secret(endpoint.api_key_encrypted) if endpoint.api_key_encrypted else ""
             shard_samples = samples[shard_idx * SHARD_SIZE:(shard_idx + 1) * SHARD_SIZE]
-            # 断点续跑：已落账的生成（不管成功还是失败）默认跳过；
-            # 但如果 snapshot 里带一个 resume 标记则允许失败的重试
-            resumed = snap.get("_resumed") or await queue.raw_redis().get(f"task:{task_id}:resumed")
-            if resumed:
-                # 续跑时只跳过成功的，失败的允许重试（新的 Redis 窗口里可能挤得进）
-                existing = set((await session.execute(
-                    select(Generation.sample_id, Generation.run_index)
-                    .where(Generation.task_id == task_id, Generation.error == ""))).all())
-            else:
-                existing = set((await session.execute(
-                    select(Generation.sample_id, Generation.run_index)
-                    .where(Generation.task_id == task_id))).all())
+            # 已有记录（成功或失败）一律跳过；需要重试的失败记录由 resume / 限流重试先删掉
+            existing = set((await session.execute(
+                select(Generation.sample_id, Generation.run_index)
+                .where(Generation.task_id == task_id))).all())
 
         client = _llm_client_from_snapshot(snap["endpoint"], api_key,
                                            mask=snap.get("mask_outbound", False))
@@ -174,13 +152,12 @@ async def run_generation_shard(ctx: dict, task_id: str, shard_idx: int) -> str:
                 try:
                     result = await client.chat(_build_messages(sample.input), params)
                 except RateLimited as e:
-                    # 限流等待超时：基础设施挤不过来，单独标记为"临时资源不足"，
-                    # 不计入失败率，但也不算成功 —— 留给续跑时重试
+                    # 限流排队超时是基础设施问题：单独标记，聚合时不记 0，由汇总阶段自动重试
                     logger.warning("task=%s sample=%s run=%d 限流超时: %s",
                                    task_id, sample.id, run_index, e)
                     return Generation(
                         task_id=task_id, sample_id=sample.id, run_index=run_index,
-                        raw_output_uri="", error=f"RATE_LIMITED: {str(e)[:200]}")
+                        raw_output_uri="", error=f"{RATE_LIMITED_PREFIX} {str(e)[:200]}")
                 except Exception as e:
                     logger.warning("task=%s sample=%s run=%d 推理失败: %s",
                                    task_id, sample.id, run_index, e)
@@ -214,62 +191,100 @@ async def run_generation_shard(ctx: dict, task_id: str, shard_idx: int) -> str:
                 session.add_all(batch)
                 await session.commit()
 
-        # 打自己完成标记，然后检查所有分片是否完成 —— 必须先打再检，否则自己永远不在已完成里
-        await queue.raw_redis().set(f"task:{task_id}:shard_done:{shard_idx}", "1", ex=86400)
-        total_shards = int(await queue.raw_redis().get(f"task:{task_id}:shards_total") or 1)
-        all_done = True
+        # 先打自己的完成标记，再检查是否所有分片都完成
+        await redis.set(f"task:{task_id}:shard_done:{shard_idx}", "1", ex=86400)
+        total_shards = int(await redis.get(f"task:{task_id}:shards_total") or 1)
         for idx in range(total_shards):
-            if not await queue.raw_redis().exists(f"task:{task_id}:shard_done:{idx}"):
-                all_done = False
-                break
-        if not all_done:
+            if not await redis.exists(f"task:{task_id}:shard_done:{idx}"):
+                return f"shard-{shard_idx}-done"
+        # 多个分片可能同时看到“全部完成”：只允许一个进入汇总
+        if not await redis.set(f"task:{task_id}:finalizing", "1", nx=True, ex=600):
             return f"shard-{shard_idx}-done"
-
-        # 所有分片都标记完成 → 汇总，决定是否进入评分
-        async with SessionLocal() as session:
-            task = await _get_task(session, task_id)
-            gen_source = task.generation_source_id or task.id
-            total_calls = int(await redis.get(f"task:{task_id}:gen_total") or 0)
-            completed = (await session.execute(
-                select(func.count()).select_from(Generation)
-                .where(Generation.task_id == gen_source))).scalar_one()
-            if completed < total_calls:
-                logger.warning("task=%s 分片都打完成标记但 DB 只有 %d/%d 条生成，可能有分片重入丢数据",
-                               task_id, completed, total_calls)
-
-            failed = (await session.execute(
-                select(func.count()).select_from(Generation)
-                .where(Generation.task_id == task_id, Generation.error != ""))).scalar_one()
-            rate_limited = (await session.execute(
-                select(func.count()).select_from(Generation)
-                .where(Generation.task_id == task_id, Generation.error.like("RATE_LIMITED:%"))
-            )).scalar_one()
-            tokens = int(await redis.get(f"task:{task_id}:tokens") or 0)
-            task.cost_stats = {"tokens_used": tokens, "budget": budget,
-                               "generation_failures": failed, "generation_rate_limited": rate_limited,
-                               "generation_total": total_calls}
-            if await _is_cancelled(task_id):
-                task.status = "cancelled"
-            elif task.status != "paused" and budget and tokens > budget * overrun:
-                task.status = "paused"
-                task.error = f"成本护栏触发：已用 {tokens} tokens"
-            elif failed and (failed - rate_limited) and total_calls and (failed - rate_limited) / total_calls > MAX_FAILURE_RATIO:
-                task.status = "failed"
-                task.error = f"推理失败率 {(failed-rate_limited)}/{total_calls} 超 {MAX_FAILURE_RATIO:.0%} 上限"
-                task.finished_at = datetime.now(timezone.utc)
-            else:
-                task.phase = "score"
-            await session.commit()
-            if task.status in ("cancelled", "failed", "paused"):
-                return task.status
-
-        # SET NX 加锁，避免评分阶段被触发两次
-        if await redis.set(f"task:{task_id}:score_enqueued", "1", nx=True, ex=3600):
-            arq_queue = await queue.get_queue()
-            await arq_queue.enqueue_job("run_scoring", task_id, None)
-        return "generation-done"
+        return await _finalize_generation(task_id)
     except Exception as exc:
         return await _fail_task(task_id, "generate", exc)
+
+
+async def _finalize_generation(task_id: str) -> str:
+    """所有分片完成后的汇总：取消 / 成本护栏 / 限流重试 / 完整性 / 失败率，然后进入评分。"""
+    settings = get_settings()
+    redis = queue.raw_redis()
+    async with SessionLocal() as session:
+        task = await _get_task(session, task_id)
+        snap = task.config_snapshot
+        budget = snap.get("budget_tokens")
+        total_calls = int(await redis.get(f"task:{task_id}:gen_total") or 0)
+        tokens = int(await redis.get(f"task:{task_id}:tokens") or 0)
+
+        def _count(*conds):
+            return select(func.count()).select_from(Generation).where(
+                Generation.task_id == task_id, *conds)
+
+        completed = (await session.execute(_count())).scalar_one()
+        rate_limited = (await session.execute(
+            _count(Generation.error.like(f"{RATE_LIMITED_PREFIX}%")))).scalar_one()
+        failed = (await session.execute(
+            _count(Generation.error != "",
+                   ~Generation.error.like(f"{RATE_LIMITED_PREFIX}%")))).scalar_one()
+        task.cost_stats = {"tokens_used": tokens, "budget": budget,
+                           "generation_failures": failed, "generation_rate_limited": rate_limited,
+                           "generation_total": total_calls}
+
+        if await _is_cancelled(task_id):
+            task.status = "cancelled"
+            await session.commit()
+            return "cancelled"
+        if budget and tokens > budget * settings.cost_overrun_ratio:
+            task.status = "paused"
+            task.error = (f"成本护栏触发：已用 {tokens} tokens，超过预算 {budget} 的 "
+                          f"{settings.cost_overrun_ratio:.0%}，可调高预算后 resume")
+            await session.commit()
+            return "paused"
+
+        if rate_limited:
+            # 限流不是模型失败：删掉这些记录，延迟后重排分片（已完成的会被跳过）
+            retries = await redis.incr(f"task:{task_id}:rl_retries")
+            await redis.expire(f"task:{task_id}:rl_retries", 86400)
+            if retries > MAX_RATE_LIMIT_RETRIES:
+                task.status = "paused"
+                task.error = (f"{rate_limited} 次调用限流重试 {MAX_RATE_LIMIT_RETRIES} 轮仍未完成，"
+                              "请降低并发/错峰后 resume")
+                await session.commit()
+                return "paused"
+            await session.execute(delete(Generation).where(
+                Generation.task_id == task_id,
+                Generation.error.like(f"{RATE_LIMITED_PREFIX}%")))
+            await session.commit()
+            samples = await load_samples(session, snap)
+            n_shards = await prepare_generation_round(redis, task_id, len(samples), snap["n_runs"],
+                                                      reset_tokens=False)
+            await _enqueue_shards(task_id, n_shards, defer_s=RATE_LIMIT_RETRY_DELAY_S)
+            logger.info("task=%s %d 次调用被限流，第 %d 轮重试", task_id, rate_limited, retries)
+            return "rate-limited-retry"
+
+        if completed < total_calls:
+            # 所有分片都完成了，记录却不全：说明有调用既没成功也没落失败账，不能带着缺口评分
+            task.status = "failed"
+            task.error = f"生成记录不完整：{completed}/{total_calls}，请检查 worker 日志后 resume 或重跑"
+            task.finished_at = datetime.now(timezone.utc)
+            await session.commit()
+            return "failed"
+        if total_calls and failed / total_calls > MAX_FAILURE_RATIO:
+            task.status = "failed"
+            task.error = f"推理失败率 {failed}/{total_calls} 超 {MAX_FAILURE_RATIO:.0%} 上限"
+            task.finished_at = datetime.now(timezone.utc)
+            await session.commit()
+            return "failed"
+
+        task.phase = "score"
+        task.progress = 0.5
+        await session.commit()
+
+    # SET NX 加锁，避免评分阶段被触发两次
+    if await redis.set(f"task:{task_id}:score_enqueued", "1", nx=True, ex=86400):
+        arq_queue = await queue.get_queue()
+        await arq_queue.enqueue_job("run_scoring", task_id, None)
+    return "generation-done"
 
 
 # ---------- 阶段二：评分 ----------
@@ -384,27 +399,10 @@ async def aggregate_task(ctx: dict, task_id: str) -> str:
 
         async with SessionLocal() as session:
             task = await _get_task(session, task_id)
-            snap = task.config_snapshot
-            weights = {g["grader_id"]: float(g.get("weight", 1.0)) for g in snap["graders"]}
-            gtypes = {g["grader_id"]: g["type"] for g in snap["graders"]}
-
-            rows = (await session.execute(
-                select(Generation.sample_id, Generation.run_index,
-                       EvalResult.grader_id, EvalResult.score, EvalResult.passed,
-                       EvalResult.error)
-                .join(EvalResult, EvalResult.generation_id == Generation.id)
-                .where(EvalResult.task_id == task_id))).all()
-            result_rows = [
-                (sid, run, gid, gtypes.get(gid, ""), score, passed, err)
-                for sid, run, gid, score, passed, err in rows
-            ]
-            gen_source = task.generation_source_id or task.id
-            failed_runs = [(sid, run) for sid, run in (await session.execute(
-                select(Generation.sample_id, Generation.run_index)
-                .where(Generation.task_id == gen_source,
-                       Generation.error != ""))).all()]
-
-            per_sample, missing = aggregate_per_sample(result_rows, weights, failed_runs)
+            # 报告与门禁共用同一取数 + 聚合入口，保证两处分数一致
+            scores = await load_task_scores(session, task)
+            per_sample, missing = scores["per_sample"], scores["missing"]
+            result_rows, failed_runs = scores["result_rows"], scores["failed_runs"]
 
             # by_grader 置信区间：先按样本求均值，再 bootstrap —— 否则多轮结果被当成独立样本
             # 把 n 放大，CI 偏窄
@@ -424,7 +422,9 @@ async def aggregate_task(ctx: dict, task_id: str) -> str:
 
             # 高方差 = 同一评分器在同一样本多次 run 间的极差（规则 0/1 不参与）
             variance = per_grader_run_variance(result_rows)
-            high_variance = {gid: ranges for gid, ranges in variance.items() if any(r > 0.3 for r in ranges)}
+            # 只统计分差超过阈值的样本（修复：此前把该评分器的全部样本都计入了 count）
+            high_variance = {gid: [r for r in ranges if r > 0.3] for gid, ranges in variance.items()}
+            high_variance = {gid: r for gid, r in high_variance.items() if r}
 
             metrics = {
                 "overall": bootstrap_ci(list(per_sample.values())) if per_sample else bootstrap_ci([]),

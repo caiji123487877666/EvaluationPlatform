@@ -18,6 +18,9 @@ for i in $(seq 1 60); do
 done
 curl -sf http://localhost:8000/healthz || { echo "API 未就绪"; exit 1; }
 
+echo "==> 检查控制台页面"
+curl -sf http://localhost:8000/tasks | grep -q '<div id="root">' || { echo "控制台页面没有随 API 一起提供"; exit 1; }
+
 echo "==> 创建数据集 + 版本"
 DS=$(curl -sf -X POST "$API/datasets" -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"name":"smoke-ds","type":"qa"}' | python -c 'import sys,json;print(json.load(sys.stdin)["id"])')
@@ -44,8 +47,27 @@ for i in $(seq 1 60); do
   STATUS=$(curl -sf "$API/eval-tasks/$TASK" -H "$AUTH" | python -c 'import sys,json;print(json.load(sys.stdin)["status"])')
   echo "  status=$STATUS"
   [ "$STATUS" = "done" ] && break
-  [ "$STATUS" = "failed" ] && { echo "任务失败"; exit 1; }
+  case "$STATUS" in
+    failed|cancelled|paused)
+      echo "任务未正常完成：status=$STATUS"
+      curl -sf "$API/eval-tasks/$TASK" -H "$AUTH"; echo
+      exit 1 ;;
+  esac
   sleep 5
 done
 
-echo "==> 冒烟通过"
+# 轮询次数用完也必须确认真的跑完了，不能直接宣布通过
+if [ "$STATUS" != "done" ]; then
+  echo "超时：任务 5 分钟内未完成（最后 status=$STATUS）"
+  exit 1
+fi
+
+echo "==> 检查逐样本结果"
+N_RESULTS=$(curl -sf "$API/eval-tasks/$TASK/results" -H "$AUTH" \
+  | python -c 'import sys,json;print(len(json.load(sys.stdin)["items"]))')
+if [ "$N_RESULTS" -lt 1 ]; then
+  echo "任务 done 但没有任何评分结果"
+  exit 1
+fi
+
+echo "==> 冒烟通过（评分结果 $N_RESULTS 条）"

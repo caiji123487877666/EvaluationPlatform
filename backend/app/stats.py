@@ -3,7 +3,7 @@
 所有对外聚合指标必须经此模块输出「均值 [下限, 上限]」，不展示裸分数。
 """
 import random
-from statistics import mean, pstdev
+from statistics import fmean, mean, pstdev
 
 
 def bootstrap_ci(values: list[float], n_boot: int = 1000, alpha: float = 0.05,
@@ -13,7 +13,7 @@ def bootstrap_ci(values: list[float], n_boot: int = 1000, alpha: float = 0.05,
         return {"mean": 0.0, "ci_low": 0.0, "ci_high": 0.0, "n": 0}
     rng = random.Random(seed)
     n = len(values)
-    boot_means = sorted(mean(rng.choices(values, k=n)) for _ in range(n_boot))
+    boot_means = sorted(fmean(rng.choices(values, k=n)) for _ in range(n_boot))
     lo = boot_means[int(n_boot * alpha / 2)]
     hi = boot_means[min(int(n_boot * (1 - alpha / 2)), n_boot - 1)]
     return {"mean": mean(values), "std": pstdev(values) if n > 1 else 0.0,
@@ -32,7 +32,7 @@ def paired_bootstrap(baseline: list[float], candidate: list[float],
     rng = random.Random(seed)
     n = len(pairs)
     diffs = [c - b for b, c in pairs]
-    boot = sorted(mean(rng.choices(diffs, k=n)) for _ in range(n_boot))
+    boot = sorted(fmean(rng.choices(diffs, k=n)) for _ in range(n_boot))
     lo = boot[int(n_boot * alpha / 2)]
     hi = boot[min(int(n_boot * (1 - alpha / 2)), n_boot - 1)]
     return {"mean_diff": mean(diffs), "ci_low": lo, "ci_high": hi, "n": n}

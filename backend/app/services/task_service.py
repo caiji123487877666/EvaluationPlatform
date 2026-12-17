@@ -1,19 +1,20 @@
-﻿"""任务服务：不可变快照、创建/克隆/重评分、幂等、恢复。"""
+"""任务服务：不可变快照、创建/克隆/重评分、幂等、恢复。"""
 import asyncio
 import json
 import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import storage
-from app.models import (Dataset, DatasetVersion, EvalTask, Grader, ModelEndpoint,
-                        Sample, TaskGrader)
+from app.models import (Dataset, DatasetVersion, EvalTask, Generation, Grader, ModelEndpoint,
+                        TaskGrader)
 from app import queue
 from app.schemas import EvalTaskCreate
 from app.config import get_settings
+from app.sampling import count_planned_samples, prepare_generation_round
 
 logger = logging.getLogger("eval-platform")
 
@@ -100,8 +101,8 @@ async def create_task(db: AsyncSession, req: EvalTaskCreate, idem_key: str | Non
                     if task is not None:
                         return task
                 await asyncio.sleep(0.5)
-            # 另一个请求可能 build_snapshot 失败了，把键清掉让本次重试
-            await redis.delete(f"idem:{idem_key}")
+            # 先到的请求可能只是慢，不能删它的占位键（否则第三个请求会建出重复任务）；
+            # 先到的请求失败时会自己删键，客户端稍后重试即可
             _err(409, "IDEMPOTENCY_CONFLICT", "相同幂等键的请求正在处理中，请稍后重试")
     try:
         task, _ = await build_snapshot(db, req)
@@ -195,7 +196,9 @@ async def rescore_task(db: AsyncSession, task_id: str, graders: list,
     snap = json.loads(json.dumps(src.config_snapshot))
     snap["graders"] = new_graders
     judge_ep = await db.get(ModelEndpoint, judge_ep_id) if judge_ep_id else None
-    if judge_ep is not None and judge_ep_id:
+    if judge_ep_id and judge_ep is None:
+        _err(404, "JUDGE_ENDPOINT_NOT_FOUND", f"评委端点不存在: {judge_ep_id}")
+    if judge_ep is not None:
         snap["judge_endpoint"] = {"id": judge_ep.id, "name": judge_ep.name, "model": judge_ep.model,
                                    "base_url": judge_ep.base_url, "rpm_limit": judge_ep.rpm_limit,
                                    "params": judge_ep.default_params}
@@ -217,48 +220,43 @@ async def rescore_task(db: AsyncSession, task_id: str, graders: list,
 
 
 async def resume_task(db: AsyncSession, task_id: str, new_budget: int | None = None) -> EvalTask:
-    """恢复被成本护栏暂停的任务。
+    """恢复暂停的任务（成本护栏 / 限流重试耗尽）。
 
-    分片是乱序完成的，done_shards 计数靠 Redis INCR 也不可靠；
-    最稳妥的做法是全量重新入队所有分片 —— 已落账的生成会被 skip，
-    失败的生成在续跑时会重试。
+    - 可选传入新预算；token 计数保留累计值，新预算与累计用量比较，不会凭空多出一份预算；
+    - 删掉失败的生成记录（推理失败 + 限流），续跑时重新调用；成功的记录跳过；
+    - 清掉上一轮的分片完成标记后全量重排分片（见 sampling.prepare_generation_round）。
     """
     task = await db.get(EvalTask, task_id)
     if task is None:
         _err(404, "TASK_NOT_FOUND", "任务不存在")
     if task.status != "paused":
         _err(409, "NOT_PAUSED", "仅 paused 状态的任务可以恢复")
+    if new_budget is not None and new_budget <= 0:
+        _err(422, "BAD_BUDGET", "new_budget 必须为正整数")
+
+    redis = queue.raw_redis()
+    used = int(await redis.get(f"task:{task_id}:tokens") or 0)
     snap = json.loads(json.dumps(task.config_snapshot))
+    budget = new_budget if new_budget is not None else snap.get("budget_tokens")
+    if budget and used > budget * get_settings().cost_overrun_ratio:
+        _err(409, "BUDGET_EXHAUSTED",
+             f"已累计使用 {used} tokens，预算 {budget} 不足以续跑，请传入更大的 new_budget")
     if new_budget is not None:
         snap["budget_tokens"] = new_budget
         task.config_snapshot = snap
-    task.status = "pending"
-    task.error = ""
+
+    await db.execute(delete(Generation).where(Generation.task_id == task_id,
+                                              Generation.error != ""))
+    task.status, task.phase, task.error = "running", "generate", ""
     await db.commit()
 
-    redis = queue.raw_redis()
-    await redis.delete(f"task:{task_id}:paused")
-    await redis.delete(f"task:{task_id}:tokens")
-    await redis.set(f"task:{task_id}:shards_done", 0, ex=86400)
-
-    # 重新查一遍样本数，决定分片数量
-    settings = get_settings()
-    SHARD_SIZE = 150
-    total_samples = (await db.execute(
-        select(Sample).where(Sample.version_id == snap["dataset_version_id"]).order_by(Sample.id)
-    )).scalars().all()
-    # 冒烟场景的样本数 = 原始样本（可能已在 paused 时被 worker 缩减）
-    if snap["tier"] == "smoke" and len(total_samples) > settings.smoke_sample_size:
-        rng = __import__("random").Random(42)
-        total_samples = sorted(rng.sample(total_samples, settings.smoke_sample_size),
-                               key=lambda s: s.id)
-    total_calls = len(total_samples) * snap["n_runs"]
-    n_shards = max(1, (len(total_samples) + SHARD_SIZE - 1) // SHARD_SIZE)
-    await redis.set(f"task:{task_id}:shards_total", n_shards, ex=86400)
-    await redis.set(f"task:{task_id}:gen_total", total_calls, ex=86400)
-
+    await redis.delete(f"task:{task_id}:rl_retries")
+    n_samples = await count_planned_samples(db, snap)
+    n_shards = await prepare_generation_round(redis, task_id, n_samples, snap["n_runs"],
+                                              reset_tokens=False)
     arq_queue = await queue.get_queue()
     for idx in range(n_shards):
         await arq_queue.enqueue_job("run_generation_shard", task_id, idx)
-    logger.info("task=%s resume 入队 %d 分片，new_budget=%s", task_id, n_shards, new_budget)
+    logger.info("task=%s resume 入队 %d 分片，new_budget=%s，累计 tokens=%d",
+                task_id, n_shards, new_budget, used)
     return task

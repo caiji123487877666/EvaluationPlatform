@@ -186,3 +186,37 @@ class Baseline(Base):
     thresholds: Mapped[dict] = mapped_column(JSONBCompat, default=dict)  # 显著性阈值
     approval: Mapped[dict] = mapped_column(JSONBCompat, default=dict)  # 提案人/复核人
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class BaselineCheck(Base):
+    """门禁检查记录：只追加不修改。基线任务会更换，因此记下检查当时的 baseline_task_id。"""
+
+    __tablename__ = "baseline_checks"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    baseline_id: Mapped[str] = mapped_column(ForeignKey("baselines.id"), index=True)
+    baseline_task_id: Mapped[str] = mapped_column(ForeignKey("eval_tasks.id"))
+    candidate_task_id: Mapped[str] = mapped_column(ForeignKey("eval_tasks.id"))
+    tier: Mapped[str] = mapped_column(String(8))
+    passed: Mapped[bool] = mapped_column(Boolean)
+    effect_threshold: Mapped[float] = mapped_column(Float)
+    comparison: Mapped[dict] = mapped_column(JSONBCompat)  # 配对差值与 CI
+    evidence: Mapped[list] = mapped_column(JSONBCompat, default=list)  # 差距最大的 badcase
+    triggered_by: Mapped[str] = mapped_column(String(64), default="")  # 用户名，或 service（CLI / CI）
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class User(Base):
+    """平台用户：控制台登录与审批身份（两人审批的提案人/复核人取自登录身份）。
+
+    CLI / CI 仍可用静态 API_TOKEN 调用，身份记为 service，不能参与审批。
+    """
+
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    display_name: Mapped[str] = mapped_column(String(128), default="")
+    password_hash: Mapped[str] = mapped_column(String(256))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)

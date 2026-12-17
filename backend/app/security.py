@@ -3,10 +3,16 @@
 - 端点 API Key 用 Fernet 加密落库，主密钥走环境变量（生产应放独立密钥服务并季度轮换）；
 - 脱敏默认只在【数据集导入时】做一次（改写评测输入会让失败归因失真）；
   出站前脱敏为按数据集开关（Dataset.mask_outbound），仅对确认含敏感信息的开放数据集启用；
-- 一期认证为静态 API Token（P3 升级 JWT + RBAC）。
+- 认证：静态 API Token（CLI/CI）+ 控制台用户 JWT；RBAC 仍在 P3。
 """
+import hashlib
 import hmac
 import re
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+import jwt
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Header, HTTPException
@@ -80,10 +86,64 @@ def mask_payload(value):
     return value
 
 
-# ---- 认证（一期简化） ----
+# ---- 认证 ----
+# 两种凭证都走 Authorization: Bearer：
+#   - 静态 API_TOKEN：给 CLI / CI 用，身份为 service，不能参与两人审批；
+#   - JWT：控制台用户登录后签发，身份为具体用户名。
 
-async def require_token(authorization: str = Header(default="")) -> str:
+@dataclass(frozen=True)
+class Principal:
+    username: str
+    kind: str  # "user" | "service"
+
+    @property
+    def is_user(self) -> bool:
+        return self.kind == "user"
+
+
+_PBKDF2_ITERATIONS = 240_000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, _PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, iterations, salt_hex, digest_hex = stored.split("$")
+    except ValueError:
+        return False
+    if algo != "pbkdf2_sha256":
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), int(iterations))
+    return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+def issue_jwt(username: str) -> tuple[str, datetime]:
+    s = get_settings()
+    expires = datetime.now(timezone.utc) + timedelta(hours=s.jwt_ttl_hours)
+    token = jwt.encode({"sub": username, "exp": expires}, s.jwt_secret, algorithm="HS256")
+    return token, expires
+
+
+def _unauthorized(message: str = "invalid token"):
+    raise HTTPException(status_code=401,
+                        detail={"error": {"code": "UNAUTHORIZED", "message": message}})
+
+
+async def require_token(authorization: str = Header(default="")) -> Principal:
     token = authorization.removeprefix("Bearer ").strip()
-    if not token or not hmac.compare_digest(token, get_settings().api_token):
-        raise HTTPException(status_code=401, detail={"error": {"code": "UNAUTHORIZED", "message": "invalid token"}})
-    return token
+    if not token:
+        _unauthorized("缺少凭证")
+    settings = get_settings()
+    if settings.api_token and hmac.compare_digest(token, settings.api_token):
+        return Principal(username="service", kind="service")
+    try:
+        claims = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    except jwt.ExpiredSignatureError:
+        _unauthorized("登录已过期，请重新登录")
+    except jwt.InvalidTokenError:
+        _unauthorized()
+    return Principal(username=str(claims.get("sub", "")), kind="user")

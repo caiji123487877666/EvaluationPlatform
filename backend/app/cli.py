@@ -112,6 +112,13 @@ def task_cancel(task_id: str):
     _show(_req("POST", f"/api/v1/eval-tasks/{task_id}:cancel"))
 
 
+@task_app.command("resume")
+def task_resume(task_id: str, budget: int | None = None):
+    """恢复暂停的任务（成本护栏 / 限流重试耗尽），可选调高 token 预算。"""
+    params = {"new_budget": budget} if budget is not None else None
+    _show(_req("POST", f"/api/v1/eval-tasks/{task_id}:resume", params=params))
+
+
 @task_app.command("rescore")
 def task_rescore(task_id: str, grader: list[str], judge_endpoint: str = ""):
     _show(_req("POST", f"/api/v1/eval-tasks/{task_id}:rescore",

@@ -66,10 +66,15 @@ class BaselineCreate(BaseModel):
     effect_threshold: float = 0.03  # 显著劣化效应量阈值（0~1 归一化分差）
 
 
-class PromoteRequest(BaseModel):
-    task_id: str  # 新的 golden baseline 任务
-    proposer: str
-    reviewer: str  # 双确认：提案人与复核人不得相同
+class ProposeRequest(BaseModel):
+    task_id: str  # 提议作为新 golden baseline 的任务；提案人取自登录身份
+    reason: str = ""
+
+
+class DecisionRequest(BaseModel):
+    """通过 / 驳回提案。proposed_at 给定时必须与当前提案一致：
+    防止页面打开期间提案被撤回重提，复核人误批了没看过的内容。"""
+    proposed_at: str | None = None
 
 
 class BaselineCheckRequest(BaseModel):

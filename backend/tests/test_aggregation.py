@@ -25,11 +25,25 @@ def test_rule_veto_zeroes_run():
     assert out["s1"] == 0.0  # 一票否决记 0，质量分不参与
 
 
-def test_rule_pass_without_quality_scores_full():
+def test_rule_only_task_pass_scores_full():
+    """纯规则任务（没有配置质量评分器）：规则全过记 1.0，不能算缺失。"""
     rows = [row("s1", 0, "rule1", gtype="rule", score=1.0, passed=True)]
-    out, _ = aggregate_per_sample(rows, {})
-    # 规则通过但没有质量评分器 → 该轮跳过（缺失）
-    assert "s1" not in out
+    out, missing = aggregate_per_sample(rows, {}, has_quality_graders=False)
+    assert out["s1"] == 1.0
+    assert missing == {}
+
+
+def test_rule_only_task_veto_scores_zero():
+    rows = [row("s1", 0, "rule1", gtype="rule", score=0.0, passed=False)]
+    out, _ = aggregate_per_sample(rows, {}, has_quality_graders=False)
+    assert out["s1"] == 0.0
+
+
+def test_rule_only_task_rule_error_is_missing():
+    """规则评分器自身出错（没有有效结果）→ 缺失，而不是 1.0。"""
+    rows = [row("s1", 0, "rule1", gtype="rule", score=0.0, passed=False, error="boom")]
+    out, missing = aggregate_per_sample(rows, {}, has_quality_graders=False)
+    assert "s1" not in out and missing == {"s1": 1}
 
 
 def test_grader_error_excluded_from_mean_when_other_valid():
@@ -80,8 +94,8 @@ def test_rule_pass_but_judge_error_round_missing():
         row("s1", 0, "r1", gtype="rule", score=1.0, passed=True),
         row("s1", 0, "j1", score=0.0, error="judge 挂了"),
     ]
-    out, missing = aggregate_per_sample(rows, {})
-    assert "s1" not in out  # 该轮缺失
+    out, missing = aggregate_per_sample(rows, {}, has_quality_graders=True)
+    assert "s1" not in out  # 配置了 Judge 但 Judge 出错 → 该轮缺失，不能记 1.0
     assert missing == {"s1": 1}
 
 
