@@ -357,7 +357,7 @@
 
 <header class="cover">
   <div class="container">
-    <span class="kicker">Production Proposal · v1.2</span>
+    <span class="kicker">Production Proposal · v1.3</span>
     <h1>AI 大模型评测平台<br><span class="grad">生产级建设方案</span></h1>
     <p class="subtitle">面向内部算法与产品团队的一站式 LLM 评测基础设施：数据集管理、自动化评测流水线、多策略评分器、横向对比报告与回归防线。</p>
     <div class="meta-grid">
@@ -1078,13 +1078,50 @@ gantt
     <span class="tag">与方案的偏差（明示）</span>
     <p>P1 骨架的评测内核与 LLM 客户端为<strong>自研实现</strong>而非 Inspect/DeepEval/LiteLLM：已通过 GraderProtocol / 客户端抽象隔离，P0 选型结论出来后可在协议层替换。若 P0 决定全面接入开源内核，P1 自研部分按适配层处理，数据模型与 API 不受影响。</p>
   </div>
+
+  <h3>v1.3 修订记录（第二轮评审）</h3>
+  <p>本轮发现 P1 骨架中若干新引入的 bug，其中 4 个阻断级会让创建任务 100% 失败；同时补了完整主链路的集成测试。修订如下：</p>
+
+  <p><strong>阻断级 bug（已修复并由集成测试锁定）</strong></p>
+  <ul>
+    <li><strong>MissingGreenlet</strong>：<code>build_snapshot</code> 里直接读 <code>version.dataset.mask_outbound</code> 触发关系懒加载，在异步会话里必然抛错。修：显式查 Dataset。</li>
+    <li><strong>resume 永远 pending</strong>：恢复时 <code>range(done, total)</code> 在"所有分片都已完成"时是空集。修：resume 接 <code>new_budget</code>，清 <code>shards_done</code>，全量重新入队分片（已落账的自动跳过，失败的允许重试）。</li>
+    <li><strong>clone 换端点 KeyError</strong>：把 <code>snap["endpoint"]</code> 换成 <code>{"id": ...}</code> 后紧接着读 <code>params</code>。修：<code>clone_task</code> 重建 <code>EvalTaskCreate</code> 再走 <code>create_task</code>。</li>
+    <li><strong>重评分 veto 丢</strong>：跳过已评规则评分器时没记它的 <code>passed</code>。修：从已有 <code>EvalResult</code> 里读出 <code>passed</code> 决定 <code>veto</code>。</li>
+  </ul>
+
+  <p><strong>严重 bug</strong></p>
+  <ul>
+    <li><strong>聚合 error 口径失真</strong>：一轮里「规则通过但所有 Judge 出错」会被算成 1.0 满分，「只有 Judge 且出错」会被算成 0.0。修：返回值改为 <code>(dict, missing_dict)</code>；一轮里无任何有效质量分时跳过，不计入均值，同时单独统计缺失率。新增 3 个测试用例锁定。</li>
+    <li><strong>限流排队超时 = 模型失败</strong>：65 秒限流等待超时抛 <code>RateLimited</code>，worker 当成推理失败。修：<code>RateLimited</code> 单独捕获，不计入 <code>generation_errors</code>；续跑时允许失败记录重试。</li>
+    <li><strong>Judge 调用异常冒泡</strong>：JudgeGrader.grade 没捕获 <code>client.chat</code> 异常，一次限流超时就会让整个任务 failed。修：全部异常捕获 → 返回 <code>GradeOutcome(error=...)</code>。</li>
+    <li><strong>分片完成判断竞态</strong>：原来用 Redis INCR，分片崩溃重放会导致计数重复。修：每个分片自己打 <code>shard_done:{idx}</code> 标记（先打自己再检查全部）；评分入队前 SET NX 加锁。</li>
+    <li><strong>hold-out 集泄漏</strong>：/eval-tasks/{id}/results 照样返回 input/reference。修：检测数据集的 <code>is_holdout</code>，hold-out 任务在 results 接口里隐藏题目内容。</li>
+  </ul>
+
+  <p><strong>工程化补充</strong></p>
+  <ul>
+    <li>Alembic 初始迁移从 <code>create_all</code> 重写为手写 <code>op.create_table</code>（固定 v1 schema，后续 autogenerate 才能正常发现差异）。</li>
+    <li>by_grader 置信区间先按样本求均值再 bootstrap，消除多轮被当成独立样本导致的 CI 偏窄。</li>
+    <li>评委端点全部字段（base_url/model/rpm/params）冻结进快照，Worker 只读快照。</li>
+    <li>rescore 补齐与 create_task 同等的校验：源任务必须 done、评委端点必须有且不得与被评相同。</li>
+    <li>幂等键在校验失败时清理，不再卡死 24 小时。</li>
+    <li>FastAPI <code>on_event("startup")</code> 改为 lifespan；SQLite 对 create_async_engine 的 pool 参数做条件分支。</li>
+    <li>新增集成测试 <code>backend/tests/test_integration.py</code>（sqlite+aiosqlite + fakeredis + mock LLM/MinIO），覆盖创建 → 生成 → 评分 → 聚合主链路。</li>
+    <li>修 worker/task_service 里 <code>queue.raw_redis()</code> 的 import 方式（模块级引用而非直接 import 函数，让 monkeypatch 在测试里能生效）。</li>
+  </ul>
+
+  <div class="callout">
+    <span class="tag">测试口径</span>
+    <p>v1.3 总计 <strong>38 个测试</strong>：36 个纯函数（聚合/评分器/统计/脱敏）+ 2 个集成测试（覆盖完整主链路）。其中 <code>test_full_pipeline_through_worker</code> 在 sqlite+aiosqlite 上真实跑通了 run_generation → shard → run_scoring → aggregate_task 全流程，会直接捕获 MissingGreenlet、队列名错用、phase 未推进等阻断问题。</p>
+  </div>
 </section>
 
 </main>
 
 <footer>
   <div class="container">
-    <p>AI 大模型评测平台 · 生产级建设方案 v1.2（v1.1 评审修订：统计显著性 / 两阶段执行 / 开源内核选型；v1.2 代码评审修订：统一聚合口径 / 确定性抽样 / 失败样本记账 / 可靠性加固）· 供内部评审使用</p>
+    <p>AI 大模型评测平台 · 生产级建设方案 v1.3（v1.1 评审修订：统计显著性 / 两阶段执行 / 开源内核选型；v1.2 代码评审修订：统一聚合口径 / 确定性抽样 / 失败样本记账 / 可靠性加固；v1.3 评审修订：MissingGreenlet 阻断 / 聚合 error 口径 / 限流与真实失败区分 / 分片完成判断）· 供内部评审使用</p>
   </div>
 </footer>
 
