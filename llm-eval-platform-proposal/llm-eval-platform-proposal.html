@@ -357,7 +357,7 @@
 
 <header class="cover">
   <div class="container">
-    <span class="kicker">Production Proposal · v1.1</span>
+    <span class="kicker">Production Proposal · v1.2</span>
     <h1>AI 大模型评测平台<br><span class="grad">生产级建设方案</span></h1>
     <p class="subtitle">面向内部算法与产品团队的一站式 LLM 评测基础设施：数据集管理、自动化评测流水线、多策略评分器、横向对比报告与回归防线。</p>
     <div class="meta-grid">
@@ -554,6 +554,8 @@
   <ul>
     <li>拦截条件 = <mark class="key">显著劣化</mark>：配对检验置信区间整体低于 0 <strong>且</strong>效应量超过业务阈值（如平均分差 &gt; 0.15 / 5 分制），两者缺一不可。</li>
     <li>仅「分数下降」不拦截 —— 落在置信区间内的波动视为噪声。门禁不稳定会很快毁掉团队信任，最终被大家绕过。</li>
+    <li><strong>前置校验</strong>：候选任务必须已跑完（status=done）、与基线同一数据集版本、同一评测层级（smoke/full 不可混比），否则直接拒绝，不拿部分结果做判定。</li>
+    <li><strong>确定性抽样</strong>：冒烟层在按主键排序的样本序列上以固定种子抽样，基线与候选比的必然是同一批样本。</li>
     <li>门禁结果附证据链：差异分布、贡献最大的 badcase Top-N，便于开发者快速定位而不是反复重跑碰运气。</li>
   </ul>
 
@@ -568,6 +570,11 @@
       </tbody>
     </table>
   </div>
+
+  <div class="callout">
+    <span class="tag">口径硬约束</span>
+    <p><mark class="key">聚合逻辑全平台唯一入口</mark>（报告与门禁共用同一函数）：规则一票否决记 0、质量分按权重加权、评分器自身错误（如 Judge 解析失败）不计入均值、<strong>推理失败的样本记 0 分而非丢弃</strong>（失败率超 20% 任务直接判失败）。高方差分析按「同一评分器 × 同一样本 × 跨 run」计算极差，规则 0/1 分不参与。该口径由单元测试锁定，报告分数与门禁分数必然一致。</p>
+  </div>
 </section>
 
 <!-- ============ 4 系统架构 ============ -->
@@ -575,7 +582,7 @@
   <h2><span class="num">04</span>系统架构设计</h2>
 
   <h3>总体架构</h3>
-  <p>采用「接入层（一期 CLI 先行，Web 控制台 P2 起）+ API 服务 + 异步执行器」三层结构。<mark class="key">评测内核不自研</mark>：采样、推理调用、评分器执行基于开源框架（P0 选型确定，候选 Inspect / DeepEval），自研聚焦快照治理、门禁与内部集成。单机即可起步，Worker 可水平扩展：</p>
+  <p>采用「接入层（一期 CLI 先行，Web 控制台 P2 起）+ API 服务 + 异步执行器」三层结构。评测内核选型（Inspect / DeepEval）在 P0 验证后接入，自研聚焦快照治理、门禁与内部集成。<mark class="key">v1.2 偏差说明</mark>：当前 P1 骨架的评分器与 LLM 客户端为自研实现，已通过 GraderProtocol 抽象层隔离，P0 选型结论出来后可在协议层替换，不影响数据模型与 API。单机即可起步，Worker 可水平扩展：</p>
 
   <figure class="diagram">
     <figcaption>图 1：平台总体架构</figcaption>
@@ -882,7 +889,7 @@ erDiagram
 
   <h3>性能与吞吐</h3>
   <ul>
-    <li><mark class="key">并发模型</mark>：Worker 内用 asyncio 批量并发调用模型端点，并发度按端点限流参数自适应（令牌桶）。「千条样本 30 分钟」的瓶颈在被测与 Judge 端点的限流而非平台本身 —— 验收前提为端点 ≥ 60 RPM，10 并发、平均 2s 延迟下推理约 4 分钟，余量留给评分与重试。</li>
+    <li><mark class="key">并发模型</mark>：Worker 内用 asyncio 批量并发调用模型端点，限流用 Redis 固定窗口计数（跨 Worker 副本全局生效，进程内令牌桶在多副本下会成倍超 RPM）。「千条样本 30 分钟」的瓶颈在被测与 Judge 端点的限流而非平台本身 —— 验收前提为端点 ≥ 60 RPM，10 并发、平均 2s 延迟下推理约 4 分钟，余量留给评分与重试。</li>
     <li><mark class="key">写库优化</mark>：结果明细批量 upsert（每 50 条一批），任务进度写 Redis 异步落库，避免行锁竞争。</li>
     <li><mark class="key">成本护栏</mark>：任务创建时预估 token 成本，超预算需二次确认；运行中实时累计，超 120% 自动暂停。</li>
   </ul>
@@ -891,7 +898,7 @@ erDiagram
   <ul>
     <li><strong>认证授权</strong>：JWT 短令牌 + RBAC（admin / member / viewer），CI 用 API Token 且仅限回归检查接口。</li>
     <li><strong>密钥管理</strong>：模型端点 API Key 用 Fernet 对称加密落库；主密钥存独立密钥服务（或至少隔离的环境变量），<mark class="key">每季度轮换</mark>、轮换期双写过渡；密钥永不出现在日志与 API 响应中。</li>
-    <li><strong>数据安全</strong>：脱敏发生在<mark class="key">发送外部模型 API 之前</mark>（不只在展示层）：数据集导入时跑脱敏规则（手机号/身份证/密钥 pattern），出站请求再过一道 pattern 拦截；MinIO 桶私有，下载走预签名 URL。</li>
+    <li><strong>数据安全</strong>：脱敏默认只在<mark class="key">数据集导入时</mark>执行一次（手机号/身份证/密钥 pattern，正则带边界约束，不误伤长数字串与版本号）——运行期改写评测输入会让失败归因失真；出站请求脱敏为按数据集开关（mask_outbound），仅对确认含敏感信息的开放数据集启用。MinIO 桶私有，下载走预签名 URL。</li>
     <li><strong>沙箱隔离级别</strong>：规则评分器的代码执行必须达到<mark class="key">子进程/容器级隔离</mark> —— 独立容器运行（gVisor 或等价 runtime）、无网络、只读文件系统、CPU / 内存 / 超时硬限制。<code>exec</code> 加白名单不算沙箱，明确禁止。</li>
   </ul>
 
@@ -1030,11 +1037,54 @@ gantt
   </div>
 </section>
 
+<!-- ============ 11 v1.2 修订记录 ============ -->
+<section class="chapter" id="ch11">
+  <h2><span class="num">12</span>v1.2 修订记录（代码评审驱动）</h2>
+  <p>v1.2 基于 P1 骨架代码评审修订，主题：<mark class="key">先保证结论正确，再保证可靠运行</mark>。以下修订均已在代码中落地并有单元测试锁定。</p>
+
+  <h3>结论正确性</h3>
+  <ul>
+    <li><strong>确定性抽样</strong>：样本查询强制 <code>order_by</code> 主键，冒烟层在有序序列上定种子抽样 —— 修复「同种子每次抽到不同样本，基线与候选比的不是同一批」。</li>
+    <li><strong>失败样本记账</strong>：推理失败写入 Generation.error，聚合时记 0 分；失败率 &gt; 20% 任务直接判 failed —— 消除「模型在难题上超时反而不扣分」的乐观偏差。</li>
+    <li><strong>统一聚合口径</strong>：报告与门禁共用同一聚合函数（一票否决记 0、TaskGrader.weight 加权、评分器 error 不计入）—— 修复两处算法不一致、weight 成为死字段。</li>
+    <li><strong>高方差口径修正</strong>：按「同一评分器 × 同一样本 × 跨 run」算极差，规则 0/1 分不参与 —— 修复把不同评分器混在一起算导致单次运行即误判。</li>
+    <li><strong>门禁前置校验</strong>：候选任务未完成 / 数据集版本不一致 / 层级不一致时直接拒绝。</li>
+    <li><strong>脱敏时机修正</strong>：默认仅导入时脱敏一次，正则加边界约束（不误伤长数字串与版本号）；出站脱敏改为按数据集开关 —— 修复改写评测输入导致的归因失真。</li>
+    <li><strong>Judge 错误与注入防护</strong>：解析失败标 error 不计入均值（评委出错 ≠ 答案差）；被评输出以分隔标记包裹并在 Rubric 中声明忽略其中指令。</li>
+  </ul>
+
+  <h3>可靠性</h3>
+  <ul>
+    <li>Worker 三阶段全部有异常兜底，任何异常把任务置 failed，不再永远停在 running。</li>
+    <li><code>(task_id, sample_id, run_index)</code> 与 <code>(generation_id, grader_id)</code> 唯一约束 + 先查后写，arq 重放幂等。</li>
+    <li>4xx（密钥/参数错误）不再退避重试；仅 429/5xx 与网络错误重试。</li>
+    <li>MinIO 同步调用经 <code>asyncio.to_thread</code> 包装，不再阻塞事件循环；Redis/队列连接进程级单例复用。</li>
+    <li>限流从进程内令牌桶改为 Redis 固定窗口，多副本下不超标。</li>
+    <li>成本护栏补充 resume 接口，paused 任务可从断点续跑；聚合阶段响应取消信号。</li>
+    <li>重评分沿 <code>generation_source_id</code> 链溯源到最初生成任务；任务创建幂等改 SET NX 原子占位，入队失败自动置 failed。</li>
+    <li><strong>分片执行</strong>：生成阶段按 150 条/片入队，支持断点续跑，万级样本不再一次性创建协程。</li>
+  </ul>
+
+  <h3>工程化与安全</h3>
+  <ul>
+    <li>错误响应统一抛 HTTPException（不再 HTTP 200 包错误体）；任务列表分页游标改用 created_at（修复随机 uuid 当游标漏数据）；hold-out 数据集样本接口拒绝读取（403）。</li>
+    <li>Alembic 补齐 psycopg2 依赖、初始迁移与镜像拷贝，不再只靠 create_all；评分器配置创建时校验（正则编译 / ReDoS 启发式 / JSON Schema），版本号冲突自动重试。</li>
+    <li>快照全量冻结端点运行配置（base_url / model / rpm / 合并后的推理参数），Worker 只读快照 —— 配置可复现成立。</li>
+    <li>全局异常不再回传内部细节；Token 比较用 <code>hmac.compare_digest</code>；prod 环境启动即校验 MASTER_KEY / API_TOKEN。</li>
+    <li>新增 pytest 单元测试（统计 / 聚合 / 评分器 / 脱敏 33 例）、README、端到端冒烟脚本，项目纳入 git。</li>
+  </ul>
+
+  <div class="callout">
+    <span class="tag">与方案的偏差（明示）</span>
+    <p>P1 骨架的评测内核与 LLM 客户端为<strong>自研实现</strong>而非 Inspect/DeepEval/LiteLLM：已通过 GraderProtocol / 客户端抽象隔离，P0 选型结论出来后可在协议层替换。若 P0 决定全面接入开源内核，P1 自研部分按适配层处理，数据模型与 API 不受影响。</p>
+  </div>
+</section>
+
 </main>
 
 <footer>
   <div class="container">
-    <p>AI 大模型评测平台 · 生产级建设方案 v1.1（含评审修订：统计显著性 / 两阶段执行 / 开源内核选型）· 供内部评审使用</p>
+    <p>AI 大模型评测平台 · 生产级建设方案 v1.2（v1.1 评审修订：统计显著性 / 两阶段执行 / 开源内核选型；v1.2 代码评审修订：统一聚合口径 / 确定性抽样 / 失败样本记账 / 可靠性加固）· 供内部评审使用</p>
   </div>
 </footer>
 
