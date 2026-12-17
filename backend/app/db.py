@@ -5,7 +5,15 @@ from sqlalchemy.orm import DeclarativeBase
 from app.config import get_settings
 
 settings = get_settings()
-engine = create_async_engine(settings.database_url, pool_size=10, max_overflow=20)
+_url = settings.database_url
+_kwargs = {}
+if _url.startswith("sqlite"):
+    _kwargs["connect_args"] = {"check_same_thread": False}
+else:
+    _kwargs["pool_size"] = 10
+    _kwargs["max_overflow"] = 20
+
+engine = create_async_engine(_url, **_kwargs)
 SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 

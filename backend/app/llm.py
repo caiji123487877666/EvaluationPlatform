@@ -1,7 +1,8 @@
-"""OpenAI 兼容模型端点客户端：指数退避重试 + Redis 全局限流。
+﻿"""OpenAI 兼容模型端点客户端：指数退避重试 + Redis 全局限流。
 
 - 限流用 Redis 固定窗口（INCR + EXPIRE），跨 worker 副本/进程全局生效；
-- 仅 429/5xx 与网络错误重试，4xx（密钥错误、参数错误）直接失败，不空等退避；
+- 仅 429/5xx 与网络错误重试，4xx（密钥错误、参数错误）直接失败；
+- 限流队列挤不过来时抛 RateLimited（与真正推理失败区分），Worker 收到会标"临时资源不足"而非计入推理失败；
 - 响应记录 system_fingerprint 与实际服务模型版本，用于追踪服务商静默更新；
 - 出站脱敏由 mask 开关控制（默认关，按数据集配置启用，见 security.py 说明）。
 """
@@ -12,19 +13,22 @@ from dataclasses import dataclass, field
 import httpx
 
 from app.config import get_settings
-from app.queue import raw_redis
+from app import queue
 from app.security import mask_payload
 
 
-class RateLimited(RuntimeError):
-    """窗口内额度耗尽且等待超过上限。"""
+class RateLimited(Exception):
+    """端点限流队列等待超时，属于基础设施问题，不计入模型失败率。"""
 
 
-async def _acquire_rate_slot(endpoint_id: str, rpm: int, max_wait_s: float = 65.0) -> None:
-    """Redis 固定窗口限流：rl:{endpoint}:{minute} 计数，超限则睡到下一窗口。"""
+async def _acquire_rate_slot(endpoint_id: str, rpm: int, max_wait_s: float = 300.0) -> None:
+    """Redis 固定窗口限流：rl:{endpoint}:{minute} 计数，超限则睡到下一窗口。
+
+    挤不过来时抛 RateLimited（不是 RuntimeError），worker 可区分处理。
+    """
     limit = max(rpm, 1)
     deadline = time.monotonic() + max_wait_s
-    redis = raw_redis()
+    redis = queue.raw_redis()
     while True:
         window = int(time.time() // 60)
         key = f"rl:{endpoint_id}:{window}"
@@ -34,7 +38,7 @@ async def _acquire_rate_slot(endpoint_id: str, rpm: int, max_wait_s: float = 65.
         if count <= limit:
             return
         if time.monotonic() > deadline:
-            raise RateLimited(f"端点 {endpoint_id} 限流等待超时（rpm={limit}）")
+            raise RateLimited(f"端点 {endpoint_id} 限流等待超时（rpm={limit}，等待 {max_wait_s}s）")
         await asyncio.sleep(min(2.0, 60 - time.time() % 60 + 0.05))
 
 
@@ -73,7 +77,10 @@ class LLMClient:
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             for _ in range(self.max_retries):
-                await _acquire_rate_slot(self.endpoint_id, self.rpm)
+                try:
+                    await _acquire_rate_slot(self.endpoint_id, self.rpm)
+                except RateLimited:
+                    raise  # 限流失败原样抛出，让调用方区分处理
                 started = time.monotonic()
                 try:
                     resp = await client.post(f"{self.base_url}/chat/completions",

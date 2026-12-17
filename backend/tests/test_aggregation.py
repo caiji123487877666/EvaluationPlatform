@@ -11,9 +11,9 @@ def row(sid, run, gid, gtype="similarity", score=1.0, passed=True, error=""):
 
 def test_weighted_average_uses_weights():
     rows = [row("s1", 0, "g1", score=1.0), row("s1", 0, "g2", score=0.0)]
-    # g1 权重 3，g2 权重 1 → (1*3 + 0*1) / 4 = 0.75
-    out = aggregate_per_sample(rows, {"g1": 3.0, "g2": 1.0})
+    out, missing = aggregate_per_sample(rows, {"g1": 3.0, "g2": 1.0})
     assert abs(out["s1"] - 0.75) < 1e-9
+    assert missing == {}
 
 
 def test_rule_veto_zeroes_run():
@@ -21,44 +21,75 @@ def test_rule_veto_zeroes_run():
         row("s1", 0, "rule1", gtype="rule", score=0.0, passed=False),
         row("s1", 0, "g1", score=1.0),
     ]
-    out = aggregate_per_sample(rows, {})
+    out, _ = aggregate_per_sample(rows, {})
     assert out["s1"] == 0.0  # 一票否决记 0，质量分不参与
 
 
 def test_rule_pass_without_quality_scores_full():
     rows = [row("s1", 0, "rule1", gtype="rule", score=1.0, passed=True)]
-    out = aggregate_per_sample(rows, {})
-    assert out["s1"] == 1.0
+    out, _ = aggregate_per_sample(rows, {})
+    # 规则通过但没有质量评分器 → 该轮跳过（缺失）
+    assert "s1" not in out
 
 
-def test_grader_error_excluded_from_mean():
+def test_grader_error_excluded_from_mean_when_other_valid():
+    # 还有一个正常评分器 → 只算那个（跳过 error 的）
     rows = [
         row("s1", 0, "g1", score=1.0),
-        row("s1", 0, "g2", score=0.0, error="judge 输出解析失败"),  # 不计入
+        row("s1", 0, "g2", score=0.0, error="judge 输出解析失败"),
     ]
-    out = aggregate_per_sample(rows, {"g1": 1.0, "g2": 1.0})
-    assert out["s1"] == 1.0  # 等权下若计入 error 行会是 0.5
+    out, _ = aggregate_per_sample(rows, {"g1": 1.0, "g2": 1.0})
+    assert out["s1"] == 1.0  # 只算 g1
 
 
 def test_failed_run_scores_zero():
     rows = [row("s1", 0, "g1", score=1.0)]
-    out = aggregate_per_sample(rows, {}, failed_runs=[("s1", 1)])
+    out, _ = aggregate_per_sample(rows, {}, failed_runs=[("s1", 1)])
     assert abs(out["s1"] - 0.5) < 1e-9  # 两轮均值 (1 + 0) / 2
 
 
 def test_multi_run_averaged_per_sample():
     rows = [row("s1", 0, "g1", score=1.0), row("s1", 1, "g1", score=0.0)]
-    out = aggregate_per_sample(rows, {})
+    out, _ = aggregate_per_sample(rows, {})
     assert abs(out["s1"] - 0.5) < 1e-9
 
 
 def test_variance_is_per_grader_per_sample():
     rows = [
-        # 同一评分器同一概率本跨 run 波动 0.4 → 极差 0.4
         row("s1", 0, "g1", score=0.2), row("s1", 1, "g1", score=0.6),
-        # 规则分 0/1 不参与方差分析
-        row("s1", 0, "r1", gtype="rule", score=1.0), row("s1", 1, "r1", gtype="rule", score=0.0, passed=False),
+        row("s1", 0, "r1", gtype="rule", score=1.0),
     ]
     out = per_grader_run_variance(rows)
     assert "r1" not in out
     assert abs(out["g1"][0] - 0.4) < 1e-9
+
+
+# ===== 以下是修复前会算错分数的口径 bug =====
+
+def test_judge_error_only_grader_round_missing():
+    """关键：一轮里只有 Judge 评分器且 Judge 出错 → 该轮缺失，不记 0 也不记 1。"""
+    rows = [row("s1", 0, "j1", score=0.0, error="judge 挂了")]
+    out, missing = aggregate_per_sample(rows, {})
+    assert out == {}  # s1 的所有轮次都缺失
+    assert missing == {"s1": 1}
+
+
+def test_rule_pass_but_judge_error_round_missing():
+    """规则全过但 Judge 全错 → 该轮缺失，不应该记 1.0 满分。"""
+    rows = [
+        row("s1", 0, "r1", gtype="rule", score=1.0, passed=True),
+        row("s1", 0, "j1", score=0.0, error="judge 挂了"),
+    ]
+    out, missing = aggregate_per_sample(rows, {})
+    assert "s1" not in out  # 该轮缺失
+    assert missing == {"s1": 1}
+
+
+def test_rule_veto_still_zeroes_when_judge_error():
+    """规则否决优先，即使 Judge 也错 → 该轮记 0。"""
+    rows = [
+        row("s1", 0, "r1", gtype="rule", score=0.0, passed=False),
+        row("s1", 0, "j1", score=0.0, error="judge 挂了"),
+    ]
+    out, _ = aggregate_per_sample(rows, {})
+    assert out["s1"] == 0.0  # 规则否决优先于 Judge 缺失

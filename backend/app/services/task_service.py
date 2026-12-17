@@ -1,15 +1,19 @@
-"""任务服务：不可变快照、创建/克隆/重评分、幂等。"""
+﻿"""任务服务：不可变快照、创建/克隆/重评分、幂等、恢复。"""
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import storage
-from app.models import DatasetVersion, EvalTask, Grader, ModelEndpoint, TaskGrader
-from app.queue import get_queue, raw_redis
+from app.models import (Dataset, DatasetVersion, EvalTask, Grader, ModelEndpoint,
+                        Sample, TaskGrader)
+from app import queue
 from app.schemas import EvalTaskCreate
+from app.config import get_settings
 
 logger = logging.getLogger("eval-platform")
 
@@ -23,6 +27,10 @@ async def build_snapshot(db: AsyncSession, req: EvalTaskCreate) -> tuple[EvalTas
     version = await db.get(DatasetVersion, req.dataset_version_id)
     if version is None:
         _err(404, "DATASET_VERSION_NOT_FOUND", "数据集版本不存在")
+    # 异步会话中关系属性默认懒加载，必须显式查出来再读；否则抛 MissingGreenlet
+    ds = await db.get(Dataset, version.dataset_id)
+    if ds is None:
+        _err(404, "DATASET_NOT_FOUND", "数据集不存在")
     endpoint = await db.get(ModelEndpoint, req.endpoint_id)
     if endpoint is None:
         _err(404, "ENDPOINT_NOT_FOUND", "模型端点不存在")
@@ -37,22 +45,30 @@ async def build_snapshot(db: AsyncSession, req: EvalTaskCreate) -> tuple[EvalTas
             "version": grader.version, "weight": g.weight, "config": grader.config,
         })
 
-    if any(g["type"] == "judge" for g in grader_snaps):
+    has_judge = any(g["type"] == "judge" for g in grader_snaps)
+    if has_judge:
         if not req.judge_endpoint_id:
             _err(422, "JUDGE_ENDPOINT_REQUIRED", "含 judge 评分器时必须指定评委模型端点")
         if req.judge_endpoint_id == req.endpoint_id:
             _err(422, "JUDGE_ISOLATION", "评委模型与被评模型不得为同一端点")
+        judge_ep = await db.get(ModelEndpoint, req.judge_endpoint_id)
+        if judge_ep is None:
+            _err(404, "JUDGE_ENDPOINT_NOT_FOUND", "评委端点不存在")
 
-    # 不可变快照：冻结数据集版本 + 端点全部运行配置（含 base_url/模型/限流/合并后的推理参数）
-    # + 评分器/Rubric 版本 + 出站脱敏开关。Worker 只从快照取运行配置，配置可复现。
+    # 不可变快照：冻结全部运行配置 —— base_url/model/rpm/合并后的推理参数 +
+    # 评委端点全部字段 + 评分器版本 + 出站脱敏开关。Worker 只读快照，配置可复现。
     snapshot = {
         "dataset_version_id": version.id,
         "dataset_version": version.version,
-        "mask_outbound": version.dataset.mask_outbound,
+        "dataset_id": version.dataset_id,
+        "mask_outbound": ds.mask_outbound,
         "endpoint": {"id": endpoint.id, "name": endpoint.name, "model": endpoint.model,
                      "base_url": endpoint.base_url, "rpm_limit": endpoint.rpm_limit,
                      "params": {**endpoint.default_params, **req.prompt_params}},
-        "judge_endpoint_id": req.judge_endpoint_id,
+        "judge_endpoint": ({"id": judge_ep.id, "name": judge_ep.name, "model": judge_ep.model,
+                             "base_url": judge_ep.base_url, "rpm_limit": judge_ep.rpm_limit,
+                             "params": judge_ep.default_params}
+                           if has_judge else None),
         "graders": grader_snaps,
         "tier": req.tier,
         "n_runs": req.n_runs,
@@ -73,7 +89,7 @@ async def build_snapshot(db: AsyncSession, req: EvalTaskCreate) -> tuple[EvalTas
 
 
 async def create_task(db: AsyncSession, req: EvalTaskCreate, idem_key: str | None) -> EvalTask:
-    redis = raw_redis()
+    redis = queue.raw_redis()
     if idem_key:
         # SET NX 原子占位：并发重复提交只有一个能建任务
         if not await redis.set(f"idem:{idem_key}", "creating", ex=86400, nx=True):
@@ -83,16 +99,21 @@ async def create_task(db: AsyncSession, req: EvalTaskCreate, idem_key: str | Non
                     task = await db.get(EvalTask, existing)
                     if task is not None:
                         return task
-                import asyncio
                 await asyncio.sleep(0.5)
+            # 另一个请求可能 build_snapshot 失败了，把键清掉让本次重试
+            await redis.delete(f"idem:{idem_key}")
             _err(409, "IDEMPOTENCY_CONFLICT", "相同幂等键的请求正在处理中，请稍后重试")
-    task, _ = await build_snapshot(db, req)
+    try:
+        task, _ = await build_snapshot(db, req)
+    except HTTPException:
+        if idem_key:
+            await redis.delete(f"idem:{idem_key}")  # 校验失败 → 幂等键不能卡死
+        raise
     try:
         await db.commit()
-        queue = await get_queue()
-        await queue.enqueue_job("run_generation", task.id)
+        arq_queue = await queue.get_queue()
+        await arq_queue.enqueue_job("run_generation", task.id)
     except Exception:
-        # 提交或入队失败：任务不能停在永远等不到调度的 pending
         task.status = "failed"
         task.error = "任务提交/入队失败"
         await db.commit()
@@ -109,19 +130,18 @@ async def clone_task(db: AsyncSession, task_id: str, endpoint_id: str | None) ->
     if src is None:
         _err(404, "TASK_NOT_FOUND", "任务不存在")
     snap = json.loads(json.dumps(src.config_snapshot))
-    if endpoint_id and endpoint_id != snap["endpoint"]["id"]:
-        endpoint = await db.get(ModelEndpoint, endpoint_id)
+    new_endpoint_id = endpoint_id or snap["endpoint"]["id"]
+    if new_endpoint_id != snap["endpoint"]["id"]:
+        endpoint = await db.get(ModelEndpoint, new_endpoint_id)
         if endpoint is None:
             _err(404, "ENDPOINT_NOT_FOUND", "模型端点不存在")
-        # 换端点 = 新任务：走 build_snapshot 重新冻结端点配置
-        snap["endpoint"] = {"id": endpoint.id}
     from app.schemas import EvalTaskCreate, TaskGraderIn
     req = EvalTaskCreate(
         name=f"{src.name} (clone)" if src.name else "",
         dataset_version_id=snap["dataset_version_id"],
-        endpoint_id=snap["endpoint"]["id"],
+        endpoint_id=new_endpoint_id,
         graders=[TaskGraderIn(grader_id=g["grader_id"], weight=g["weight"]) for g in snap["graders"]],
-        judge_endpoint_id=snap.get("judge_endpoint_id"),
+        judge_endpoint_id=(snap["judge_endpoint"]["id"] if snap.get("judge_endpoint") else None),
         prompt_params=snap["endpoint"]["params"],
         tier=snap["tier"], n_runs=snap["n_runs"], budget_tokens=snap.get("budget_tokens"),
     )
@@ -134,7 +154,7 @@ async def _generation_source(db: AsyncSession, task: EvalTask) -> str:
     current = task
     while current.generation_source_id:
         if current.generation_source_id in seen:
-            break  # 防御成环
+            break
         seen.add(current.generation_source_id)
         nxt = await db.get(EvalTask, current.generation_source_id)
         if nxt is None:
@@ -143,13 +163,18 @@ async def _generation_source(db: AsyncSession, task: EvalTask) -> str:
     return current.id
 
 
-async def rescore_task(db: AsyncSession, task_id: str, graders: list, judge_endpoint_id: str | None) -> EvalTask:
+async def rescore_task(db: AsyncSession, task_id: str, graders: list,
+                       judge_endpoint_id: str | None) -> EvalTask:
     """仅重跑评分阶段：复用已落盘原始输出，零重复推理。"""
     src = await db.get(EvalTask, task_id)
     if src is None:
         _err(404, "TASK_NOT_FOUND", "任务不存在")
+    if src.status != "done":
+        _err(409, "TASK_NOT_DONE", "源任务未完成，不能发起重评分")
     origin_id = await _generation_source(db, src)
-    snap = json.loads(json.dumps(src.config_snapshot))
+
+    # 校验新评分器集合
+    has_judge = False
     new_graders = []
     for g in graders:
         grader = await db.get(Grader, g.grader_id)
@@ -157,8 +182,23 @@ async def rescore_task(db: AsyncSession, task_id: str, graders: list, judge_endp
             _err(404, "GRADER_NOT_FOUND", f"评分器不存在: {g.grader_id}")
         new_graders.append({"grader_id": grader.id, "name": grader.name, "type": grader.type,
                             "version": grader.version, "weight": g.weight, "config": grader.config})
+        if grader.type == "judge":
+            has_judge = True
+
+    judge_ep_id = judge_endpoint_id or (src.config_snapshot.get("judge_endpoint") or {}).get("id")
+    if has_judge:
+        if not judge_ep_id:
+            _err(422, "JUDGE_ENDPOINT_REQUIRED", "含 judge 评分器时必须指定评委模型端点")
+        if judge_ep_id == src.endpoint_id:
+            _err(422, "JUDGE_ISOLATION", "评委模型与被评模型不得为同一端点")
+
+    snap = json.loads(json.dumps(src.config_snapshot))
     snap["graders"] = new_graders
-    snap["judge_endpoint_id"] = judge_endpoint_id or snap.get("judge_endpoint_id")
+    judge_ep = await db.get(ModelEndpoint, judge_ep_id) if judge_ep_id else None
+    if judge_ep is not None and judge_ep_id:
+        snap["judge_endpoint"] = {"id": judge_ep.id, "name": judge_ep.name, "model": judge_ep.model,
+                                   "base_url": judge_ep.base_url, "rpm_limit": judge_ep.rpm_limit,
+                                   "params": judge_ep.default_params}
 
     task = EvalTask(name=f"{src.name} (rescore)" if src.name else "",
                     dataset_version_id=src.dataset_version_id, endpoint_id=src.endpoint_id,
@@ -171,31 +211,54 @@ async def rescore_task(db: AsyncSession, task_id: str, graders: list, judge_endp
                           grader_version=g["version"], weight=g["weight"]))
     await storage.put_json(f"tasks/{task.id}/snapshot.json", snap)
     await db.commit()
-    queue = await get_queue()
-    # 评分阶段复用最初生成任务的产物
-    await queue.enqueue_job("run_scoring", task.id, origin_id)
+    arq_queue = await queue.get_queue()
+    await arq_queue.enqueue_job("run_scoring", task.id, origin_id)
     return task
 
 
-async def resume_task(db: AsyncSession, task_id: str) -> EvalTask:
-    """恢复被成本护栏暂停的任务：从断点继续（已落账的生成自动跳过）。"""
+async def resume_task(db: AsyncSession, task_id: str, new_budget: int | None = None) -> EvalTask:
+    """恢复被成本护栏暂停的任务。
+
+    分片是乱序完成的，done_shards 计数靠 Redis INCR 也不可靠；
+    最稳妥的做法是全量重新入队所有分片 —— 已落账的生成会被 skip，
+    失败的生成在续跑时会重试。
+    """
     task = await db.get(EvalTask, task_id)
     if task is None:
         _err(404, "TASK_NOT_FOUND", "任务不存在")
     if task.status != "paused":
         _err(409, "NOT_PAUSED", "仅 paused 状态的任务可以恢复")
+    snap = json.loads(json.dumps(task.config_snapshot))
+    if new_budget is not None:
+        snap["budget_tokens"] = new_budget
+        task.config_snapshot = snap
     task.status = "pending"
     task.error = ""
     await db.commit()
-    await raw_redis().delete(f"task:{task_id}:paused")
-    # 重新入队未完成的分片（已完成分片内的已落账生成会被跳过）
-    redis = raw_redis()
-    total_shards = int(await redis.get(f"task:{task_id}:shards_total") or 0)
-    queue = await get_queue()
-    if total_shards > 0:
-        done_shards = int(await redis.get(f"task:{task_id}:shards_done") or 0)
-        for idx in range(done_shards, total_shards):
-            await queue.enqueue_job("run_generation_shard", task_id, idx)
-    else:
-        await queue.enqueue_job("run_generation", task_id)
+
+    redis = queue.raw_redis()
+    await redis.delete(f"task:{task_id}:paused")
+    await redis.delete(f"task:{task_id}:tokens")
+    await redis.set(f"task:{task_id}:shards_done", 0, ex=86400)
+
+    # 重新查一遍样本数，决定分片数量
+    settings = get_settings()
+    SHARD_SIZE = 150
+    total_samples = (await db.execute(
+        select(Sample).where(Sample.version_id == snap["dataset_version_id"]).order_by(Sample.id)
+    )).scalars().all()
+    # 冒烟场景的样本数 = 原始样本（可能已在 paused 时被 worker 缩减）
+    if snap["tier"] == "smoke" and len(total_samples) > settings.smoke_sample_size:
+        rng = __import__("random").Random(42)
+        total_samples = sorted(rng.sample(total_samples, settings.smoke_sample_size),
+                               key=lambda s: s.id)
+    total_calls = len(total_samples) * snap["n_runs"]
+    n_shards = max(1, (len(total_samples) + SHARD_SIZE - 1) // SHARD_SIZE)
+    await redis.set(f"task:{task_id}:shards_total", n_shards, ex=86400)
+    await redis.set(f"task:{task_id}:gen_total", total_calls, ex=86400)
+
+    arq_queue = await queue.get_queue()
+    for idx in range(n_shards):
+        await arq_queue.enqueue_job("run_generation_shard", task_id, idx)
+    logger.info("task=%s resume 入队 %d 分片，new_budget=%s", task_id, n_shards, new_budget)
     return task

@@ -1,5 +1,6 @@
 """FastAPI 应用入口。"""
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -13,13 +14,21 @@ logging.basicConfig(
 )
 logger = logging.getLogger("eval-platform")
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # API 进程启动时做配置校验；Worker 进程不会走这里
+    try:
+        validate_startup()
+    except Exception as e:
+        logger.error("启动校验失败: %s", e)
+        raise
+    yield
+
+
 app = FastAPI(title="Eval Platform", version="0.2.0",
-              description="AI 大模型评测平台（内部）· 方案 v1.2")
-
-
-@app.on_event("startup")
-async def startup():
-    validate_startup()
+              description="AI 大模型评测平台（内部）· 方案 v1.2",
+              lifespan=lifespan)
 
 
 @app.exception_handler(Exception)

@@ -62,7 +62,8 @@ async def _sample_scores(db: AsyncSession, task: EvalTask) -> dict[str, float]:
     failed_runs = [(sid, run) for sid, run in (await db.execute(
         select(Generation.sample_id, Generation.run_index)
         .where(Generation.task_id == gen_source, Generation.error != ""))).all()]
-    return aggregate_per_sample(result_rows, weights, failed_runs)
+    per_sample, _missing = aggregate_per_sample(result_rows, weights, failed_runs)
+    return per_sample
 
 
 @router.post("/{baseline_id}/check")

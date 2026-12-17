@@ -6,6 +6,7 @@ P0 选型确定开源内核（Inspect / DeepEval）后可在 protocol 层接入�
 """
 import difflib
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -13,6 +14,8 @@ from typing import Protocol
 import jsonschema
 
 from app.llm import LLMClient
+
+logger = logging.getLogger("eval-worker")
 
 
 @dataclass
@@ -109,22 +112,38 @@ class JudgeGrader:
             output=output,
             max_score=self.max_score,
         )
-        result = await self.client.chat(
-            [{"role": "user", "content": prompt}],
-            params={"temperature": 0},
-        )
+        content = ""
         try:
-            parsed = json.loads(result.content)
+            result = await self.client.chat(
+                [{"role": "user", "content": prompt}],
+                params={"temperature": 0},
+            )
+            content = result.content
+            parsed = json.loads(content)
             raw = float(parsed["score"])
             reason = str(parsed.get("reason", ""))
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-            # 降级：正则提取分数。仍提取不到 → 标 error，不计入均值（评委出错 ≠ 答案差）
-            m = re.search(r'"score"\s*:\s*([0-9.]+)', result.content)
-            if m is None:
-                return GradeOutcome(score=0.0, error="judge 输出解析失败",
-                                    detail={"raw": result.content[:500]})
-            raw = float(m.group(1))
-            reason = "评委输出解析降级：正则提取"
+        except Exception as e:
+            # 评委调用或解析都不应冒泡到 worker 让整个任务失败
+            logger.warning("judge 调用/解析失败: %s", e)
+            # 降级：若有原始输出则尝试正则提取；否则直接标 error
+            if content:
+                m = re.search(r'"score"\s*:\s*([0-9]+(?:\.[0-9]+)?)', content)
+                if m:
+                    try:
+                        raw = float(m.group(1))
+                        reason = "正则降级提取"
+                    except ValueError:
+                        return GradeOutcome(score=0.0,
+                                            error=f"judge 正则降级也失败: {e}",
+                                            detail={"raw": content[:500]})
+                else:
+                    return GradeOutcome(score=0.0,
+                                        error=f"judge 输出无法解析: {e}",
+                                        detail={"raw": content[:500]})
+            else:
+                return GradeOutcome(score=0.0,
+                                    error=f"judge 调用失败: {type(e).__name__}: {e}",
+                                    detail={})
         raw = min(max(raw, 0.0), float(self.max_score))
         return GradeOutcome(score=raw / self.max_score,
                             detail={"raw_score": raw, "max_score": self.max_score, "reason": reason})
