@@ -1,5 +1,6 @@
 """任务服务：不可变快照、创建/克隆/重评分、幂等、恢复。"""
 import asyncio
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import storage
-from app.models import (Dataset, DatasetVersion, EvalTask, Generation, Grader, ModelEndpoint,
+from app.models import (AutoGateRun, Baseline, Dataset, DatasetVersion, EvalTask, Generation, Grader, ModelEndpoint,
                         TaskGrader)
 from app import queue
 from app.schemas import EvalTaskCreate
@@ -56,6 +57,10 @@ async def build_snapshot(db: AsyncSession, req: EvalTaskCreate) -> tuple[EvalTas
         if judge_ep is None:
             _err(404, "JUDGE_ENDPOINT_NOT_FOUND", "评委端点不存在")
 
+    gate_error = await gate_baseline_error(db, req.gate_baseline_id, version.id, req.tier)
+    if gate_error:
+        _err(422, "GATE_BASELINE_MISMATCH", gate_error)
+
     # 不可变快照：冻结全部运行配置 —— base_url/model/rpm/合并后的推理参数 +
     # 评委端点全部字段 + 评分器版本 + 出站脱敏开关。Worker 只读快照，配置可复现。
     snapshot = {
@@ -74,6 +79,7 @@ async def build_snapshot(db: AsyncSession, req: EvalTaskCreate) -> tuple[EvalTas
         "tier": req.tier,
         "n_runs": req.n_runs,
         "budget_tokens": req.budget_tokens,
+        "gate_baseline_id": req.gate_baseline_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     task = EvalTask(
@@ -85,19 +91,46 @@ async def build_snapshot(db: AsyncSession, req: EvalTaskCreate) -> tuple[EvalTas
     for g in grader_snaps:
         db.add(TaskGrader(task_id=task.id, grader_id=g["grader_id"],
                           grader_version=g["version"], weight=g["weight"]))
+    if req.gate_baseline_id:
+        db.add(AutoGateRun(task_id=task.id, baseline_id=req.gate_baseline_id))
     await storage.put_json(f"tasks/{task.id}/snapshot.json", snapshot)
     return task, snapshot
 
 
+async def gate_baseline_error(db: AsyncSession, baseline_id: str | None,
+                              dataset_version_id: str, tier: str) -> str | None:
+    """自动门禁的基线必须与任务同数据集版本、同层级，否则任务跑完也比不了。"""
+    if not baseline_id:
+        return None
+    bl = await db.get(Baseline, baseline_id)
+    if bl is None:
+        return "关联的基线不存在"
+    base_task = await db.get(EvalTask, bl.task_id)
+    if base_task is None:
+        return "基线指向的任务不存在"
+    if base_task.dataset_version_id != dataset_version_id:
+        return f"基线「{bl.name}」与任务的数据集版本不同"
+    if base_task.tier != tier:
+        return f"基线「{bl.name}」是{'冒烟' if base_task.tier == 'smoke' else '全量'}层级，与任务不同"
+    return None
+
+
 async def create_task(db: AsyncSession, req: EvalTaskCreate, idem_key: str | None) -> EvalTask:
     redis = queue.raw_redis()
+    # 幂等键绑定请求内容：同一个键换了内容提交，说明调用方复用了键，不能悄悄返回旧任务
+    fp = hashlib.sha256(json.dumps(req.model_dump(mode="json"), sort_keys=True,
+                                   ensure_ascii=False).encode()).hexdigest()[:16]
     if idem_key:
-        # SET NX 原子占位：并发重复提交只有一个能建任务
-        if not await redis.set(f"idem:{idem_key}", "creating", ex=86400, nx=True):
+        # SET NX 原子占位：并发重复提交只有一个能建任务。值为「请求指纹:状态或任务 ID」
+        if not await redis.set(f"idem:{idem_key}", f"{fp}:creating", ex=86400, nx=True):
             for _ in range(10):  # 等先到的请求写完 task_id（最多 ~5s）
-                existing = await redis.get(f"idem:{idem_key}")
-                if existing and existing != "creating":
-                    task = await db.get(EvalTask, existing)
+                existing = await redis.get(f"idem:{idem_key}") or ""
+                # 升级前写入的值没有指纹（只有 creating 或任务 ID），这类不比对内容
+                prev_fp, value = existing.split(":", 1) if ":" in existing else (None, existing)
+                if prev_fp is not None and prev_fp != fp:
+                    _err(422, "IDEMPOTENCY_KEY_REUSED", "这个幂等键已用于另一份不同的请求，请换一个新键")
+                if value and value != "creating":
+                    task = await db.get(EvalTask, value)
                     if task is not None:
                         return task
                 await asyncio.sleep(0.5)
@@ -122,7 +155,7 @@ async def create_task(db: AsyncSession, req: EvalTaskCreate, idem_key: str | Non
             await redis.delete(f"idem:{idem_key}")
         raise
     if idem_key:
-        await redis.set(f"idem:{idem_key}", task.id, ex=86400)
+        await redis.set(f"idem:{idem_key}", f"{fp}:{task.id}", ex=86400)
     return task
 
 
@@ -146,6 +179,10 @@ async def clone_task(db: AsyncSession, task_id: str, endpoint_id: str | None) ->
         prompt_params=snap["endpoint"]["params"],
         tier=snap["tier"], n_runs=snap["n_runs"], budget_tokens=snap.get("budget_tokens"),
     )
+    # 沿用自动门禁；基线已换成不同版本 / 层级时不再关联，免得「再跑一次」直接失败
+    gate_id = snap.get("gate_baseline_id")
+    if gate_id and not await gate_baseline_error(db, gate_id, req.dataset_version_id, req.tier):
+        req.gate_baseline_id = gate_id
     return await create_task(db, req, idem_key=None)
 
 
@@ -195,6 +232,7 @@ async def rescore_task(db: AsyncSession, task_id: str, graders: list,
 
     snap = json.loads(json.dumps(src.config_snapshot))
     snap["graders"] = new_graders
+    snap.pop("gate_baseline_id", None)  # 换了评分器，分数口径与基线不同，不做自动门禁
     judge_ep = await db.get(ModelEndpoint, judge_ep_id) if judge_ep_id else None
     if judge_ep_id and judge_ep is None:
         _err(404, "JUDGE_ENDPOINT_NOT_FOUND", f"评委端点不存在: {judge_ep_id}")

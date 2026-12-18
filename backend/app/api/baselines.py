@@ -3,7 +3,6 @@
 审批记录存在 Baseline.approval：pending 是唯一的待复核提案，history 只追加，
 通过 / 驳回 / 撤回都留痕。每次给出结论的门禁检查写入 baseline_checks。
 """
-import asyncio
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -13,12 +12,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.aggregation import load_task_scores
-from app.api.console_schemas import BaselineCreated, BaselineList, BaselineView, GateCheck, GateCheckList
+from app.api.console_schemas import AutoGateView, BaselineCreated, BaselineList, BaselineView, GateCheck, GateCheckList
 from app.db import get_db
-from app.models import Baseline, BaselineCheck, EvalTask, Report
+from app.models import AutoGateRun, Baseline, BaselineCheck, EvalTask, Report
 from app.schemas import BaselineCheckRequest, BaselineCreate, DecisionRequest, ProposeRequest
 from app.security import Principal, require_token
-from app.stats import is_significant_regression, paired_bootstrap
+from app.gate import GateError, run_gate
 
 router = APIRouter(prefix="/baselines", tags=["baselines"], dependencies=[Depends(require_token)])
 
@@ -58,7 +57,7 @@ def _check_view(c: BaselineCheck, briefs: dict[str, dict]) -> dict:
         "tier": c.tier,
         "comparison": c.comparison,
         "effect_threshold": c.effect_threshold,
-        "verdict": "无显著劣化（波动在置信区间内）" if c.passed else "显著劣化",
+        "verdict": "无显著劣化" if c.passed else "显著劣化",
         "evidence_top_badcases": c.evidence,
         "triggered_by": c.triggered_by,
         "created_at": c.created_at.isoformat(),
@@ -249,47 +248,14 @@ async def check_regression(baseline_id: str, req: BaselineCheckRequest,
     前置校验不通过（4xx）时没有结论，不落库。
     """
     bl = await _get_baseline(db, baseline_id)
-    base_task = await db.get(EvalTask, bl.task_id)
     cand_task = await db.get(EvalTask, req.candidate_task_id)
-    if base_task is None:
-        _err(404, "BASELINE_TASK_NOT_FOUND", "基线指向的任务不存在")
     if cand_task is None:
         _err(404, "TASK_NOT_FOUND", "候选任务不存在")
-    # 前置校验：候选必须已跑完，且与基线同层级、同数据集版本，否则比的不是一回事
-    if cand_task.status != "done":
-        _err(409, "CANDIDATE_NOT_DONE",
-             f"候选任务尚未完成（status={cand_task.status}），不能拿部分结果做门禁")
-    if base_task is not None and cand_task.dataset_version_id != base_task.dataset_version_id:
-        _err(422, "VERSION_MISMATCH", "候选与基线的数据集版本不一致，无法比较")
-    if base_task is not None and req.tier != base_task.tier:
-        _err(422, "TIER_MISMATCH", f"请求层级 {req.tier} 与基线任务层级 {base_task.tier} 不一致")
-
-    base_scores = await _sample_scores(db, base_task)
-    cand_scores = await _sample_scores(db, cand_task)
-    common = sorted(set(base_scores) & set(cand_scores))
-    if len(common) < 30:
-        _err(422, "INSUFFICIENT_OVERLAP",
-             f"配对样本不足（{len(common)} < 30），无法做显著性判定")
-
-    # bootstrap 是纯 CPU 计算，放到线程里，避免大数据集时卡住其他请求
-    comparison = await asyncio.to_thread(paired_bootstrap, [base_scores[s] for s in common],
-                                         [cand_scores[s] for s in common])
-    threshold = float(bl.thresholds.get("effect_threshold", 0.03))
-    regressed = is_significant_regression(comparison, threshold)
-
-    # 证据链：贡献最大的 badcase Top-N
-    diffs = sorted(((s, cand_scores[s] - base_scores[s]) for s in common), key=lambda x: x[1])
-    evidence = [{"sample_id": s, "delta": round(d, 4),
-                 "baseline": round(base_scores[s], 4), "candidate": round(cand_scores[s], 4)}
-                for s, d in diffs[:10]]
-    check = BaselineCheck(
-        baseline_id=bl.id, baseline_task_id=base_task.id, candidate_task_id=cand_task.id,
-        tier=req.tier, passed=not regressed, effect_threshold=threshold,
-        comparison={k: round(v, 4) if isinstance(v, float) else v for k, v in comparison.items()},
-        evidence=evidence, triggered_by=principal.username)
-    db.add(check)
-    await db.commit()
-    return _check_view(check, await _task_briefs(db, {base_task.id, cand_task.id}))
+    try:
+        check = await run_gate(db, bl, cand_task, req.tier, principal.username)
+    except GateError as e:
+        _err(e.status, e.code, e.message)
+    return _check_view(check, await _task_briefs(db, {check.baseline_task_id, check.candidate_task_id}))
 
 
 @router.get("/{baseline_id}/checks", response_model=GateCheckList)
@@ -310,3 +276,36 @@ async def list_checks(baseline_id: str,
     briefs = await _task_briefs(db, {i for c in rows for i in (c.baseline_task_id, c.candidate_task_id)})
     return {"total": total, "offset": offset, "limit": limit,
             "items": [_check_view(c, briefs) for c in rows]}
+
+
+# 任务视角：某个任务作为候选参加过的门禁检查（报告页展示自动门禁结果）
+task_router = APIRouter(prefix="/eval-tasks", tags=["baselines"], dependencies=[Depends(require_token)])
+
+
+@task_router.get("/{task_id}/gate-checks", response_model=list[GateCheck])
+async def task_gate_checks(task_id: str, db: AsyncSession = Depends(get_db)):
+    if await db.get(EvalTask, task_id) is None:
+        _err(404, "TASK_NOT_FOUND", "任务不存在")
+    rows = (await db.execute(select(BaselineCheck).where(BaselineCheck.candidate_task_id == task_id)
+                             .order_by(BaselineCheck.created_at.desc(), BaselineCheck.id)
+                             .limit(20))).scalars().all()
+    briefs = await _task_briefs(db, {i for c in rows for i in (c.baseline_task_id, c.candidate_task_id)})
+    return [_check_view(c, briefs) for c in rows]
+
+
+@task_router.get("/{task_id}/auto-gate", response_model=AutoGateView | None)
+async def task_auto_gate(task_id: str, db: AsyncSession = Depends(get_db)):
+    """任务的自动门禁状态；创建时没选基线（或升级前创建、尚未执行）时返回 null。"""
+    if await db.get(EvalTask, task_id) is None:
+        _err(404, "TASK_NOT_FOUND", "任务不存在")
+    run = await db.get(AutoGateRun, task_id)
+    if run is None:
+        return None
+    bl = await db.get(Baseline, run.baseline_id)
+    check = await db.get(BaselineCheck, run.check_id) if run.check_id else None
+    view = None
+    if check is not None:
+        view = _check_view(check, await _task_briefs(db, {check.baseline_task_id, check.candidate_task_id}))
+    return {"status": run.status, "baseline_id": run.baseline_id, "baseline_name": bl.name if bl else None,
+            "reason": run.reason, "attempts": run.attempts, "check": view,
+            "updated_at": run.updated_at.isoformat() if run.updated_at else None}

@@ -144,6 +144,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/tiers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Tier Info */
+        get: operations["tier_info_api_v1_settings_tiers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/eval-tasks": {
         parameters: {
             query?: never;
@@ -348,6 +365,7 @@ export interface paths {
          * @description 每个样本一行：总分、各评分器分数、问题标记。默认低分在前，方便直接看 badcase。
          *
          *     flag 多选时取并集（命中任一标记即返回）；grader_id 给定时按该评分器分数排序与筛选。
+         *     tag 给定时只看该标签取值为 tag_value 的样本；tag_value 为空表示「未标注」。
          *     没有分数的样本（全部轮次缺失）排在最后。
          */
         get: operations["list_samples_api_v1_eval_tasks__task_id__samples_get"];
@@ -371,6 +389,26 @@ export interface paths {
          * @description 单个样本的完整证据：输入、参考答案、每轮输出与各评分器的分数和理由。
          */
         get: operations["get_sample_api_v1_eval_tasks__task_id__samples__sample_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval-tasks/{task_id}/slices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Slices
+         * @description 按样本标签分组的总分区间。tag 不给时取标注样本最多的标签；没有任何标签时 slices 为空。
+         */
+        get: operations["get_slices_api_v1_eval_tasks__task_id__slices_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -516,6 +554,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/eval-tasks/{task_id}/gate-checks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Task Gate Checks */
+        get: operations["task_gate_checks_api_v1_eval_tasks__task_id__gate_checks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval-tasks/{task_id}/auto-gate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Task Auto Gate
+         * @description 任务的自动门禁状态；创建时没选基线（或升级前创建、尚未执行）时返回 null。
+         */
+        get: operations["task_auto_gate_api_v1_eval_tasks__task_id__auto_gate_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/compare": {
         parameters: {
             query?: never;
@@ -555,6 +630,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/compare/slices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Compare Slices
+         * @description 按样本标签分组，比较 vs 任务（默认第二个任务）与锚点，都只用共同样本。
+         */
+        get: operations["compare_slices_api_v1_compare_slices_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -585,6 +680,32 @@ export interface components {
             reviewer: string;
             /** Decided At */
             decided_at?: string | null;
+        };
+        /**
+         * AutoGateView
+         * @description 任务完成后自动门禁的执行状态。pending：等任务完成；running：检查中；
+         *     done：已出结论（见 check）；skipped：没能比较（见 reason）。
+         */
+        AutoGateView: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "running" | "done" | "skipped";
+            /** Baseline Id */
+            baseline_id: string;
+            /** Baseline Name */
+            baseline_name?: string | null;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Attempts */
+            attempts: number;
+            check?: components["schemas"]["GateCheck"] | null;
+            /** Updated At */
+            updated_at?: string | null;
         };
         /** BaselineCheckRequest */
         BaselineCheckRequest: {
@@ -713,6 +834,31 @@ export interface components {
             /** Holdout */
             holdout: boolean;
         };
+        /** CompareSlice */
+        CompareSlice: {
+            /** Value */
+            value: string | null;
+            /** N */
+            n: number;
+            anchor: components["schemas"]["CI"];
+            other: components["schemas"]["CI"];
+            diff: components["schemas"]["PairedDiff"];
+        };
+        /** CompareSlices */
+        CompareSlices: {
+            /** Tags */
+            tags: components["schemas"]["TagKey"][];
+            /** Tag */
+            tag: string | null;
+            /** Anchor Task Id */
+            anchor_task_id: string;
+            /** Vs Task Id */
+            vs_task_id: string;
+            /** Slices */
+            slices: components["schemas"]["CompareSlice"][];
+            /** Omitted Values */
+            omitted_values: number;
+        };
         /** CompareView */
         CompareView: {
             /** Anchor Task Id */
@@ -756,6 +902,22 @@ export interface components {
              */
             owner_id: string;
         };
+        /** DatasetItem */
+        DatasetItem: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Type */
+            type: string;
+            /** Is Holdout */
+            is_holdout: boolean;
+        };
+        /** DatasetList */
+        DatasetList: {
+            /** Items */
+            items: components["schemas"]["DatasetItem"][];
+        };
         /**
          * DecisionRequest
          * @description 通过 / 驳回提案。proposed_at 给定时必须与当前提案一致：
@@ -792,6 +954,26 @@ export interface components {
              * @default 60
              */
             rpm_limit: number;
+        };
+        /** EndpointItem */
+        EndpointItem: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Model */
+            model: string;
+            /** Base Url */
+            base_url: string;
+            /** Rpm Limit */
+            rpm_limit: number;
+            /** Has Key */
+            has_key: boolean;
+        };
+        /** EndpointList */
+        EndpointList: {
+            /** Items */
+            items: components["schemas"]["EndpointItem"][];
         };
         /** EndpointRef */
         EndpointRef: {
@@ -838,6 +1020,8 @@ export interface components {
             n_runs: number;
             /** Budget Tokens */
             budget_tokens?: number | null;
+            /** Gate Baseline Id */
+            gate_baseline_id?: string | null;
         };
         /**
          * GateCheck
@@ -940,6 +1124,29 @@ export interface components {
             config?: {
                 [key: string]: unknown;
             };
+        };
+        /** GraderItem */
+        GraderItem: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "rule" | "similarity" | "judge";
+            /** Version */
+            version: number;
+            /** Config */
+            config: {
+                [key: string]: unknown;
+            };
+        };
+        /** GraderList */
+        GraderList: {
+            /** Items */
+            items: components["schemas"]["GraderItem"][];
         };
         /** GraderRef */
         GraderRef: {
@@ -1220,6 +1427,21 @@ export interface components {
             /** Preview */
             preview?: string | null;
         };
+        /** SliceView */
+        SliceView: {
+            /** Mean */
+            mean: number;
+            /** Ci Low */
+            ci_low: number;
+            /** Ci High */
+            ci_high: number;
+            /** N */
+            n: number;
+            /** Std */
+            std?: number | null;
+            /** Value */
+            value: string | null;
+        };
         /** SnapshotSummary */
         SnapshotSummary: {
             /** Dataset Id */
@@ -1236,6 +1458,15 @@ export interface components {
             budget_tokens?: number | null;
             /** Created At */
             created_at?: string | null;
+        };
+        /** TagKey */
+        TagKey: {
+            /** Key */
+            key: string;
+            /** Tagged Samples */
+            tagged_samples: number;
+            /** N Values */
+            n_values: number;
         };
         /** TaskBrief */
         TaskBrief: {
@@ -1302,6 +1533,8 @@ export interface components {
             /** Graders */
             graders: components["schemas"]["GraderRef"][];
             overall?: components["schemas"]["CI"] | null;
+            /** Gate Baseline Id */
+            gate_baseline_id?: string | null;
             /** Created At */
             created_at?: string | null;
             /** Finished At */
@@ -1327,6 +1560,17 @@ export interface components {
             items: components["schemas"]["TaskView"][];
             /** Next Cursor */
             next_cursor: string | null;
+        };
+        /** TaskSlices */
+        TaskSlices: {
+            /** Tags */
+            tags: components["schemas"]["TagKey"][];
+            /** Tag */
+            tag: string | null;
+            /** Slices */
+            slices: components["schemas"]["SliceView"][];
+            /** Omitted Values */
+            omitted_values: number;
         };
         /** TaskView */
         TaskView: {
@@ -1374,10 +1618,17 @@ export interface components {
             /** Graders */
             graders: components["schemas"]["GraderRef"][];
             overall?: components["schemas"]["CI"] | null;
+            /** Gate Baseline Id */
+            gate_baseline_id?: string | null;
             /** Created At */
             created_at?: string | null;
             /** Finished At */
             finished_at?: string | null;
+        };
+        /** TierInfo */
+        TierInfo: {
+            /** Smoke Sample Size */
+            smoke_sample_size: number;
         };
         /** UserView */
         UserView: {
@@ -1410,6 +1661,26 @@ export interface components {
              * @default
              */
             commit_msg: string;
+        };
+        /** VersionItem */
+        VersionItem: {
+            /** Id */
+            id: string;
+            /** Version */
+            version: number;
+            /** Sample Count */
+            sample_count: number;
+            /** Commit Msg */
+            commit_msg: string;
+            /** Snapshot Uri */
+            snapshot_uri: string;
+            /** Created At */
+            created_at?: string | null;
+        };
+        /** VersionList */
+        VersionList: {
+            /** Items */
+            items: components["schemas"]["VersionItem"][];
         };
     };
     responses: never;
@@ -1521,7 +1792,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["DatasetList"];
                 };
             };
             /** @description Validation Error */
@@ -1589,7 +1860,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["VersionList"];
                 };
             };
             /** @description Validation Error */
@@ -1693,7 +1964,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["EndpointList"];
                 };
             };
             /** @description Validation Error */
@@ -1759,7 +2030,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["GraderList"];
                 };
             };
             /** @description Validation Error */
@@ -1795,6 +2066,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    tier_info_api_v1_settings_tiers_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TierInfo"];
                 };
             };
             /** @description Validation Error */
@@ -1868,7 +2170,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["TaskView"];
                 };
             };
             /** @description Validation Error */
@@ -2041,7 +2343,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["TaskView"];
                 };
             };
             /** @description Validation Error */
@@ -2201,6 +2503,8 @@ export interface operations {
                 max_score?: number | null;
                 flag?: ("veto" | "grader_error" | "gen_failed" | "missing" | "high_variance")[] | null;
                 grader_id?: string | null;
+                tag?: string | null;
+                tag_value?: string | null;
                 offset?: number;
                 limit?: number;
             };
@@ -2255,6 +2559,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SampleDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_slices_api_v1_eval_tasks__task_id__slices_get: {
+        parameters: {
+            query?: {
+                tag?: string | null;
+            };
+            header?: {
+                authorization?: string;
+            };
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskSlices"];
                 };
             };
             /** @description Validation Error */
@@ -2552,6 +2891,72 @@ export interface operations {
             };
         };
     };
+    task_gate_checks_api_v1_eval_tasks__task_id__gate_checks_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string;
+            };
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateCheck"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    task_auto_gate_api_v1_eval_tasks__task_id__auto_gate_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string;
+            };
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoGateView"] | null;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     compare_tasks_api_v1_compare_get: {
         parameters: {
             query: {
@@ -2608,6 +3013,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CompareSampleList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    compare_slices_api_v1_compare_slices_get: {
+        parameters: {
+            query: {
+                task_ids: string;
+                tag?: string | null;
+                vs?: string | null;
+            };
+            header?: {
+                authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompareSlices"];
                 };
             };
             /** @description Validation Error */

@@ -1,5 +1,6 @@
 """应用配置：全部经环境变量注入，见 .env.example。"""
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -24,6 +25,14 @@ class Settings(BaseSettings):
     jwt_ttl_hours: int = 12
     # 前端构建产物目录；存在时由 API 进程直接提供页面（单服务部署）
     frontend_dist: str = "frontend_dist"
+
+    # 门禁通知：群机器人 Webhook。kind 取 feishu / dingtalk / wecom / generic（通用 JSON）
+    notify_webhook_url: str = ""
+    notify_webhook_kind: Literal["feishu", "dingtalk", "wecom", "generic"] = "generic"
+    notify_on_pass: bool = False  # 默认只通知未通过和未执行
+    notify_task_events: bool = True  # 任务失败、暂停时通知
+    # 控制台对外地址，用于通知里的链接，如 https://eval.example.com；为空时消息不带链接
+    console_base_url: str = ""
 
     default_concurrency: int = 10
     default_n_runs: int = 1

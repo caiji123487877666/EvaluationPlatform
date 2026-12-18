@@ -11,11 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.baselines import _sample_scores
-from app.api.console_schemas import CompareSampleList, CompareView
+from app.api.console_schemas import CompareSampleList, CompareSlices, CompareView
 from app.api.task_insights import _is_holdout, _preview
 from app.db import get_db
 from app.models import EvalTask, Sample
 from app.security import require_token
+from app.slicing import group, load_tags, tag_keys
 from app.stats import bootstrap_ci, paired_bootstrap
 
 router = APIRouter(prefix="/compare", tags=["compare"], dependencies=[Depends(require_token)])
@@ -124,3 +125,35 @@ async def compare_samples(task_ids: str,
             s = samples.get(item["sample_id"])
             item["preview"] = _preview(s.input) if s else ""
     return {"total": len(items), "items": page, "holdout": holdout}
+
+
+def _slices(anchor: dict[str, float], other: dict[str, float], tags: dict[str, dict], tag: str,
+            common: list[str]) -> tuple[list[dict], int]:
+    groups, omitted = group(tags, tag, common)
+    out = []
+    for value, sids in groups:
+        a, o = [anchor[s] for s in sids], [other[s] for s in sids]
+        comp = paired_bootstrap(a, o)
+        out.append({"value": value, "n": len(sids), "anchor": _rounded(bootstrap_ci(a)),
+                    "other": _rounded(bootstrap_ci(o)), "diff": {**_rounded(comp), "verdict": _verdict(comp)}})
+    return out, omitted
+
+
+@router.get("/slices", response_model=CompareSlices)
+async def compare_slices(task_ids: str, tag: str | None = None, vs: str | None = None,
+                         db: AsyncSession = Depends(get_db)):
+    """按样本标签分组，比较 vs 任务（默认第二个任务）与锚点，都只用共同样本。"""
+    tasks, per_task, common = await _load(db, task_ids)
+    anchor, others = tasks[0].id, [t.id for t in tasks[1:]]
+    if vs is None:
+        vs = others[0]
+    elif vs not in others:
+        _err(422, "BAD_VS", "vs 必须是锚点以外的对比任务")
+    tags = await load_tags(db, common)
+    keys = tag_keys(tags)
+    if tag is None and keys:
+        tag = keys[0]["key"]
+    slices, omitted = (await asyncio.to_thread(_slices, per_task[anchor], per_task[vs], tags, tag, common)
+                       if tag else ([], 0))
+    return {"tags": keys, "tag": tag, "anchor_task_id": anchor, "vs_task_id": vs,
+            "slices": slices, "omitted_values": omitted}

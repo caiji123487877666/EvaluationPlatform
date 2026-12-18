@@ -4,6 +4,8 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.console_schemas import GraderList, TierInfo
+from app.config import get_settings
 from app.db import get_db
 from app.graders import validate_grader_config
 from app.models import Grader
@@ -40,8 +42,17 @@ async def create_grader(req: GraderCreate, db: AsyncSession = Depends(get_db)):
     _err(409, "VERSION_CONFLICT", f"版本号冲突，请重试: {last_error}")
 
 
-@router.get("")
+@router.get("", response_model=GraderList)
 async def list_graders(db: AsyncSession = Depends(get_db)):
     rows = (await db.execute(select(Grader).order_by(Grader.name, Grader.version.desc()))).scalars().all()
     return {"items": [{"id": g.id, "name": g.name, "type": g.type, "version": g.version,
                        "config": g.config} for g in rows]}
+
+
+# 放在评分器路由下只是为了少开一个模块：新建任务页要知道冒烟抽多少条
+tier_router = APIRouter(prefix="/settings", tags=["settings"], dependencies=[Depends(require_token)])
+
+
+@tier_router.get("/tiers", response_model=TierInfo)
+async def tier_info():
+    return {"smoke_sample_size": get_settings().smoke_sample_size}

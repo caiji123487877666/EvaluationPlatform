@@ -1,3 +1,4 @@
+import { PlusOutlined } from "@ant-design/icons";
 import { App, Button, Empty, InputNumber, Modal, Progress, Segmented, Space, Table, Tooltip } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useState } from "react";
@@ -220,9 +221,14 @@ export default function TaskListPage() {
             setCursors([undefined]);
           }}
         />
-        <span className="faint" style={{ marginLeft: "auto", fontSize: 13 }}>
-          新建任务目前通过 <code>evalctl task run</code> 提交
-        </span>
+        <Button
+          type="primary"
+          icon={<PlusOutlined />}
+          style={{ marginLeft: "auto" }}
+          onClick={() => navigate("/tasks/new")}
+        >
+          新建任务
+        </Button>
       </div>
 
       <div className="panel" style={{ padding: 0, overflow: "hidden" }}>

@@ -1,7 +1,7 @@
 import { CheckCircleFilled, ExclamationCircleFilled, InfoCircleOutlined } from "@ant-design/icons";
 import { Alert, App, Breadcrumb, Button, Progress, Segmented, Skeleton, Tag, Tooltip } from "antd";
 import { useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ApiError } from "../api/client";
 import {
   isActive,
@@ -13,6 +13,8 @@ import {
   type SampleFlag,
 } from "../api/hooks";
 import { FLAG_META } from "../components/FlagTag";
+import { TaskGatePanel } from "../components/GatePanel";
+import { TaskSlicesPanel } from "../components/SlicesPanel";
 import { ScoreHistogram, ScoreHistogramTable, type Bin } from "../components/ScoreHistogram";
 import { ScoreRange } from "../components/ScoreRange";
 import { StatusBadge } from "../components/StatusBadge";
@@ -167,6 +169,7 @@ export default function TaskReportPage() {
   const done = task.data?.status === "done";
   const report = useReport(taskId, done);
   const [histView, setHistView] = useState<"chart" | "table">("chart");
+  const [sp, setSp] = useSearchParams();
 
   if (task.isLoading)
     return (
@@ -249,6 +252,12 @@ export default function TaskReportPage() {
           title={t.error}
           style={{ marginBottom: 16 }}
         />
+      )}
+
+      {t.gate_baseline_id && (
+        <div style={{ marginBottom: 16 }}>
+          <TaskGatePanel task={t} />
+        </div>
       )}
 
       {!done && <ProgressPanel taskId={taskId} active={isActive(t.status)} />}
@@ -386,6 +395,12 @@ export default function TaskReportPage() {
                 ))}
             </section>
           </div>
+
+          <TaskSlicesPanel
+            taskId={taskId}
+            tag={sp.get("tag") ?? undefined}
+            onTagChange={(tag) => setSp({ tag }, { replace: true })}
+          />
 
           <section className="panel" aria-labelledby="cost-h">
             <h2 id="cost-h" className="panel-title">

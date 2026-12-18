@@ -1,10 +1,11 @@
-import { Breadcrumb, Button, Empty, Select, Segmented, Slider, Table, Tooltip } from "antd";
+import { Breadcrumb, Button, Empty, Select, Segmented, Slider, Table, Tag, Tooltip } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { CheckCircleFilled, CloseCircleFilled } from "@ant-design/icons";
+import { CheckCircleFilled, CloseCircleFilled, CloseOutlined } from "@ant-design/icons";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { useSamples, useTask, type SampleFlag, type SampleRow } from "../api/hooks";
 import { FLAG_META, FLAG_ORDER, FlagTag } from "../components/FlagTag";
+import { sliceLabel } from "../components/SlicesPanel";
 import { ScoreBar } from "../components/ScoreRange";
 import { SampleDetailPanel } from "../components/SampleDetailPanel";
 import { fmtScore, shortId } from "../format";
@@ -24,6 +25,9 @@ function useFilters() {
     grader: sp.get("grader") ?? undefined,
     page: num("page") ?? 1,
     open: sp.get("open") ?? undefined,
+    // 从「按标签」点进来：tag_value 为空表示没有这个标签的样本
+    tag: sp.get("tag") || undefined,
+    tagValue: sp.get("tag_value") ?? "",
   };
   const update = (patch: Record<string, string | string[] | undefined>, keepPage = false) => {
     const next = new URLSearchParams(sp);
@@ -48,11 +52,14 @@ export default function SamplesPage() {
     max_score: filters.max,
     flag: filters.flags.length ? filters.flags : undefined,
     grader_id: filters.grader,
+    tag: filters.tag,
+    tag_value: filters.tag ? filters.tagValue : undefined,
     offset: (filters.page - 1) * PAGE,
     limit: PAGE,
   });
   const graders = data?.graders ?? task.data?.graders ?? [];
-  const filtered = filters.min !== undefined || filters.max !== undefined || filters.flags.length > 0;
+  const filtered =
+    filters.min !== undefined || filters.max !== undefined || filters.flags.length > 0 || !!filters.tag;
 
   const graderCols: ColumnsType<SampleRow> = graders.map((g) => ({
     title: (
@@ -202,6 +209,16 @@ export default function SamplesPage() {
             );
           })}
         </div>
+        {filters.tag && (
+          <Tag
+            closable
+            onClose={() => update({ tag: undefined, tag_value: undefined })}
+            closeIcon={<CloseOutlined aria-label="去掉标签筛选" />}
+            style={{ marginInlineEnd: 0 }}
+          >
+            {filters.tag} = {sliceLabel(filters.tagValue || null)}
+          </Tag>
+        )}
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginLeft: "auto", flexWrap: "wrap" }}>
           <Select
             size="small"
@@ -227,7 +244,15 @@ export default function SamplesPage() {
             <Button
               size="small"
               type="link"
-              onClick={() => update({ min: undefined, max: undefined, flag: undefined })}
+              onClick={() =>
+                update({
+                  min: undefined,
+                  max: undefined,
+                  flag: undefined,
+                  tag: undefined,
+                  tag_value: undefined,
+                })
+              }
             >
               清除筛选
             </Button>

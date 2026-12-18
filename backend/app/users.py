@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models import User
-from app.security import hash_password
+from app.security import RESERVED_USERNAMES, hash_password
 
 
 def _read_password() -> str:
@@ -32,6 +32,8 @@ async def _run(args) -> None:
         if args.cmd != "list":
             user = (await s.execute(select(User).where(User.username == args.username))).scalar_one_or_none()
         if args.cmd == "add":
+            if args.username.lower() in RESERVED_USERNAMES:
+                sys.exit(f"{args.username} 是系统保留名（记录里代表 CLI / CI 或自动执行），请换一个用户名")
             if user is not None:
                 sys.exit(f"用户已存在: {args.username}")
             s.add(User(username=args.username, display_name=args.display_name or args.username,

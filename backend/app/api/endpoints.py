@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.console_schemas import EndpointList
 from app.db import get_db
 from app.models import ModelEndpoint
 from app.schemas import EndpointCreate
@@ -23,7 +24,7 @@ async def create_endpoint(req: EndpointCreate, db: AsyncSession = Depends(get_db
     return {"id": ep.id, "name": ep.name}
 
 
-@router.get("")
+@router.get("", response_model=EndpointList)
 async def list_endpoints(db: AsyncSession = Depends(get_db)):
     rows = (await db.execute(select(ModelEndpoint).order_by(ModelEndpoint.created_at.desc()))).scalars().all()
     return {"items": [{"id": e.id, "name": e.name, "model": e.model, "base_url": e.base_url,

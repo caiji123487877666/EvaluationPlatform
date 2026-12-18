@@ -43,7 +43,8 @@ const TaskLink = ({ id, task }: { id?: string | null; task?: TaskBrief | null })
     <span className="faint">—</span>
   );
 
-const actor = (name: string) => (name === "service" ? "CLI / CI" : name || "—");
+const actor = (name: string) =>
+  name === "service" ? "CLI / CI" : name === "auto" ? "自动（任务完成后）" : name || "—";
 
 function explain(c: GateCheck) {
   if (!c.pass) return "候选显著更差，且平均差距超过阈值，门禁拦截。";
@@ -146,7 +147,7 @@ function GatePanel({ baseline }: { baseline: Baseline }) {
       width: 380,
       render: (_, c) => <DiffRange diff={c.comparison} domain={domain} threshold={c.effect_threshold} />,
     },
-    { title: "触发", key: "by", width: 110, render: (_, c) => actor(c.triggered_by) },
+    { title: "触发", key: "by", width: 150, render: (_, c) => actor(c.triggered_by) },
     {
       title: "时间",
       key: "at",

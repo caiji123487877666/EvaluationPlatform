@@ -128,6 +128,10 @@ def issue_jwt(username: str) -> tuple[str, datetime]:
     return token, expires
 
 
+# 审计记录（门禁检查的 triggered_by 等）里的特殊身份：service = CLI / CI，auto = 任务完成后自动执行
+RESERVED_USERNAMES = frozenset({"service", "auto"})
+
+
 def _unauthorized(message: str = "invalid token"):
     raise HTTPException(status_code=401,
                         detail={"error": {"code": "UNAUTHORIZED", "message": message}})
@@ -146,4 +150,7 @@ async def require_token(authorization: str = Header(default="")) -> Principal:
         _unauthorized("登录已过期，请重新登录")
     except jwt.InvalidTokenError:
         _unauthorized()
-    return Principal(username=str(claims.get("sub", "")), kind="user")
+    sub = str(claims.get("sub", ""))
+    if not sub or sub in RESERVED_USERNAMES:
+        _unauthorized()  # 这些名字在审计记录里有特殊含义，登录用户不能冒用
+    return Principal(username=sub, kind="user")

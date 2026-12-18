@@ -20,12 +20,16 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
+from arq import cron
+
 from sqlalchemy import delete, func, select
 
 from app import storage
 from app.aggregation import RATE_LIMITED_PREFIX, load_task_scores, per_grader_run_variance
+from app import notify
 from app.config import get_settings
 from app.db import SessionLocal
+from app.gate import run_auto_gate, sweep_auto_gates
 from app.graders import build_grader
 from app.llm import LLMClient, RateLimited
 from app.models import EvalResult, EvalTask, Generation, ModelEndpoint, Report, Sample
@@ -49,19 +53,36 @@ async def _get_task(session, task_id) -> EvalTask:
     return task
 
 
+async def _notify_task(task_id: str, event: str) -> None:
+    """任务失败 / 暂停时发通知。多个分片可能同时走到这里，10 分钟内同一事件只发一次。"""
+    try:
+        if not await queue.raw_redis().set(f"notify:{task_id}:{event}", "1", nx=True, ex=600):
+            return
+        async with SessionLocal() as session:
+            task = await session.get(EvalTask, task_id)
+        if task is not None:
+            await notify.task_event(task, event)
+    except Exception:
+        logger.exception("task=%s %s 通知失败", task_id, event)
+
+
 async def _fail_task(task_id: str, stage: str, exc: Exception) -> str:
     """阶段级兜底：任何未捕获异常都把任务置为 failed。"""
     logger.exception("task=%s stage=%s failed: %s", task_id, stage, exc)
+    changed = False
     try:
         async with SessionLocal() as session:
             task = await session.get(EvalTask, task_id)
-            if task is not None and task.status not in ("cancelled",):
+            if task is not None and task.status not in ("cancelled", "failed"):
                 task.status = "failed"
                 task.error = f"{stage} 阶段异常: {type(exc).__name__}: {exc}"[:500]
                 task.finished_at = datetime.now(timezone.utc)
                 await session.commit()
+                changed = True
     except Exception:
         logger.exception("task=%s 标记 failed 失败", task_id)
+    if changed:
+        await _notify_task(task_id, "failed")
     return "failed"
 
 
@@ -200,7 +221,10 @@ async def run_generation_shard(ctx: dict, task_id: str, shard_idx: int) -> str:
         # 多个分片可能同时看到“全部完成”：只允许一个进入汇总
         if not await redis.set(f"task:{task_id}:finalizing", "1", nx=True, ex=600):
             return f"shard-{shard_idx}-done"
-        return await _finalize_generation(task_id)
+        result = await _finalize_generation(task_id)
+        if result in ("paused", "failed"):
+            await _notify_task(task_id, result)
+        return result
     except Exception as exc:
         return await _fail_task(task_id, "generate", exc)
 
@@ -456,6 +480,12 @@ async def aggregate_task(ctx: dict, task_id: str) -> str:
             await session.commit()
         logger.info("task=%s 聚合完成 overall=%.4f missing=%d",
                     task_id, metrics["overall"]["mean"], sum(missing.values()))
+        if (task.config_snapshot or {}).get("gate_baseline_id"):
+            try:
+                arq_queue = await queue.get_queue()
+                await arq_queue.enqueue_job("run_auto_gate", task_id)
+            except Exception:  # 报告已经产出，门禁入队失败不能把任务改成 failed
+                logger.exception("task=%s 自动门禁入队失败", task_id)
         return "done"
     except Exception as exc:
         return await _fail_task(task_id, "aggregate", exc)
@@ -487,7 +517,9 @@ th{{background:#eef2f9;text-align:left}}</style></head><body>
 
 
 class WorkerSettings:
-    functions = [run_generation, run_generation_shard, run_scoring, aggregate_task]
+    functions = [run_generation, run_generation_shard, run_scoring, aggregate_task, run_auto_gate]
+    # 每 5 分钟补一次漏掉的自动门禁（入队丢失、执行者中途挂掉）
+    cron_jobs = [cron(sweep_auto_gates, minute=set(range(0, 60, 5)), run_at_startup=True)]
     redis_settings = queue.arq_settings()
     max_jobs = 20
     job_timeout = 3600

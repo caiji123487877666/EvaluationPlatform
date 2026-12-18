@@ -51,8 +51,9 @@ class EvalTaskCreate(BaseModel):
     judge_endpoint_id: str | None = None  # 评委模型端点，须与被评模型隔离
     prompt_params: dict = Field(default_factory=dict)  # temperature 等推理参数
     tier: Literal["smoke", "full"] = "full"
-    n_runs: int = 1
+    n_runs: int = Field(default=1, ge=1, le=10)
     budget_tokens: int | None = None  # 成本护栏：超 120% 自动暂停
+    gate_baseline_id: str | None = None  # 任务完成后自动与这条基线做门禁检查
 
 
 class RescoreRequest(BaseModel):

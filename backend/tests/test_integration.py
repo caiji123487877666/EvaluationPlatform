@@ -14,6 +14,7 @@ from app.db import SessionLocal
 from app.models import (Dataset, DatasetVersion, EvalTask,
                         Generation, Grader, ModelEndpoint, Report, Sample)
 from app.services import task_service
+from app.gate import run_auto_gate, sweep_auto_gates
 from app.worker import run_generation, run_generation_shard, run_scoring, aggregate_task
 
 
@@ -108,7 +109,8 @@ from app import worker as w  # noqa: E402
 from app.llm import RateLimited  # noqa: E402
 
 _JOBS = {"run_generation": run_generation, "run_generation_shard": run_generation_shard,
-         "run_scoring": run_scoring, "aggregate_task": aggregate_task}
+         "run_scoring": run_scoring, "aggregate_task": aggregate_task, "run_auto_gate": run_auto_gate,
+         "sweep_auto_gates": sweep_auto_gates}
 
 
 async def _drain(jobs, max_steps=200):

@@ -10,6 +10,7 @@ import {
   type CompareSample,
   type DiffDirection,
 } from "../api/hooks";
+import { CompareSlicesPanel } from "../components/SlicesPanel";
 import { DiffRange, diffDomain, VerdictBadge } from "../components/DiffRange";
 import { ScoreBar, ScoreRange } from "../components/ScoreRange";
 import { TaskPicker } from "../components/TaskPicker";
@@ -26,6 +27,9 @@ export default function ComparePage() {
   const direction = DIRECTIONS.find((d) => d === sp.get("dir")) ?? "any";
   const focusParam = sp.get("focus") ?? undefined;
   const focus = focusParam && ids.slice(1).includes(focusParam) ? focusParam : undefined;
+  const vsParam = sp.get("vs") ?? undefined;
+  const vs = vsParam && ids.slice(1).includes(vsParam) ? vsParam : undefined;
+  const tag = sp.get("tag") ?? undefined;
 
   const update = (patch: Record<string, string | undefined>) => {
     const next = new URLSearchParams(sp);
@@ -280,6 +284,16 @@ export default function ComparePage() {
             scroll={{ x: 1180 }}
           />
         </section>
+
+        {ready && (
+          <CompareSlicesPanel
+            taskIds={ids}
+            names={Object.fromEntries(series.map((e) => [e.task_id, name(e)]))}
+            tag={tag}
+            vs={vs}
+            onChange={update}
+          />
+        )}
 
         {ready && (
           <section className="panel" aria-labelledby="samples-h">

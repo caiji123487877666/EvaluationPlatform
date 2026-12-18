@@ -46,6 +46,7 @@ class TaskView(BaseModel):
     generation_source_id: str | None = None
     graders: list[GraderRef]
     overall: CI | None = None
+    gate_baseline_id: str | None = None  # 完成后自动门禁的基线
     created_at: str | None = None
     finished_at: str | None = None
 
@@ -311,3 +312,106 @@ class BaselineList(BaseModel):
 class BaselineCreated(BaseModel):
     id: str
     name: str
+
+
+# ---------------- 按标签切片 ----------------
+
+class TagKey(BaseModel):
+    key: str
+    tagged_samples: int
+    n_values: int
+
+
+class SliceView(CI):
+    value: str | None  # null 表示没有这个标签的样本
+
+
+class TaskSlices(BaseModel):
+    tags: list[TagKey]
+    tag: str | None
+    slices: list[SliceView]
+    omitted_values: int  # 取值太多时省略掉的组数
+
+
+class CompareSlice(BaseModel):
+    value: str | None
+    n: int
+    anchor: CI
+    other: CI
+    diff: PairedDiff
+
+
+class CompareSlices(BaseModel):
+    tags: list[TagKey]
+    tag: str | None
+    anchor_task_id: str
+    vs_task_id: str
+    slices: list[CompareSlice]
+    omitted_values: int
+
+
+# ---------------- 新建任务用的选项列表 ----------------
+
+class DatasetItem(BaseModel):
+    id: str
+    name: str
+    type: str
+    is_holdout: bool
+
+
+class DatasetList(BaseModel):
+    items: list[DatasetItem]
+
+
+class VersionItem(BaseModel):
+    id: str
+    version: int
+    sample_count: int
+    commit_msg: str
+    snapshot_uri: str
+    created_at: str | None = None
+
+
+class VersionList(BaseModel):
+    items: list[VersionItem]
+
+
+class EndpointItem(BaseModel):
+    id: str
+    name: str
+    model: str
+    base_url: str
+    rpm_limit: int
+    has_key: bool
+
+
+class EndpointList(BaseModel):
+    items: list[EndpointItem]
+
+
+class GraderItem(BaseModel):
+    id: str
+    name: str
+    type: Literal["rule", "similarity", "judge"]
+    version: int
+    config: dict[str, Any]
+
+
+class GraderList(BaseModel):
+    items: list[GraderItem]
+
+
+class TierInfo(BaseModel):
+    smoke_sample_size: int
+
+
+class AutoGateView(BaseModel):
+    """任务完成后自动门禁的执行状态。pending：等任务完成；running：检查中；
+    done：已出结论（见 check）；skipped：没能比较（见 reason）。"""
+    status: Literal["pending", "running", "done", "skipped"]
+    baseline_id: str
+    baseline_name: str | None = None
+    reason: str = ""
+    attempts: int
+    check: GateCheck | None = None
+    updated_at: str | None = None

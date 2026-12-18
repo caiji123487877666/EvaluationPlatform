@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import storage
+from app.api.console_schemas import DatasetList, VersionList
 from app.db import get_db
 from app.models import Dataset, DatasetVersion, Sample
 from app.schemas import DatasetCreate, VersionCreate
@@ -33,7 +34,7 @@ async def create_dataset(req: DatasetCreate, db: AsyncSession = Depends(get_db))
     return {"id": ds.id, "name": ds.name}
 
 
-@router.get("")
+@router.get("", response_model=DatasetList)
 async def list_datasets(db: AsyncSession = Depends(get_db)):
     rows = (await db.execute(select(Dataset).order_by(Dataset.created_at.desc()))).scalars().all()
     return {"items": [{"id": d.id, "name": d.name, "type": d.type, "is_holdout": d.is_holdout}
@@ -77,12 +78,13 @@ async def create_version(dataset_id: str, req: VersionCreate, db: AsyncSession =
             "snapshot_uri": ver.snapshot_uri}
 
 
-@router.get("/{dataset_id}/versions")
+@router.get("/{dataset_id}/versions", response_model=VersionList)
 async def list_versions(dataset_id: str, db: AsyncSession = Depends(get_db)):
     rows = (await db.execute(select(DatasetVersion).where(DatasetVersion.dataset_id == dataset_id)
                              .order_by(DatasetVersion.version.desc()))).scalars().all()
     return {"items": [{"id": v.id, "version": v.version, "sample_count": v.sample_count,
-                       "commit_msg": v.commit_msg, "snapshot_uri": v.snapshot_uri} for v in rows]}
+                       "commit_msg": v.commit_msg, "snapshot_uri": v.snapshot_uri,
+                       "created_at": v.created_at.isoformat() if v.created_at else None} for v in rows]}
 
 
 @router.get("/versions/{version_id}/samples")

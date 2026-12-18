@@ -5,6 +5,7 @@ import BaselineDetailPage from "./pages/BaselineDetailPage";
 import BaselineListPage from "./pages/BaselineListPage";
 import ComparePage from "./pages/ComparePage";
 import LoginPage from "./pages/LoginPage";
+import NewTaskPage from "./pages/NewTaskPage";
 import SamplesPage from "./pages/SamplesPage";
 import TaskListPage from "./pages/TaskListPage";
 import TaskReportPage from "./pages/TaskReportPage";
@@ -30,6 +31,7 @@ export default function App() {
       >
         <Route path="/" element={<Navigate to="/tasks" replace />} />
         <Route path="/tasks" element={<TaskListPage />} />
+        <Route path="/tasks/new" element={<NewTaskPage />} />
         <Route path="/tasks/:taskId" element={<TaskReportPage />} />
         <Route path="/tasks/:taskId/samples" element={<SamplesPage />} />
         <Route path="/compare" element={<ComparePage />} />

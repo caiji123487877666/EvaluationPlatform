@@ -13,10 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import storage
 from app.aggregation import load_task_scores
-from app.api.console_schemas import ProgressView, ReportView, SampleDetail, SampleList
+from app.api.console_schemas import ProgressView, ReportView, SampleDetail, SampleList, TaskSlices
 from app.db import get_db
 from app.models import Dataset, DatasetVersion, EvalResult, EvalTask, Generation, Report, Sample
 from app.sampling import count_planned_samples
+from app.slicing import group, load_tags, matches, tag_keys
+from app.stats import bootstrap_ci
 from app.security import require_token
 
 router = APIRouter(prefix="/eval-tasks", tags=["eval-tasks"], dependencies=[Depends(require_token)])
@@ -185,12 +187,15 @@ async def list_samples(task_id: str,
                        max_score: float | None = Query(default=None, ge=0, le=1),
                        flag: list[Flag] | None = Query(default=None),
                        grader_id: str | None = None,
+                       tag: str | None = None,
+                       tag_value: str | None = None,
                        offset: int = Query(default=0, ge=0),
                        limit: int = Query(default=50, ge=1, le=200),
                        db: AsyncSession = Depends(get_db)):
     """每个样本一行：总分、各评分器分数、问题标记。默认低分在前，方便直接看 badcase。
 
     flag 多选时取并集（命中任一标记即返回）；grader_id 给定时按该评分器分数排序与筛选。
+    tag 给定时只看该标签取值为 tag_value 的样本；tag_value 为空表示「未标注」。
     没有分数的样本（全部轮次缺失）排在最后。
     """
     task = await _get_task(db, task_id)
@@ -205,6 +210,9 @@ async def list_samples(task_id: str,
         items = [i for i in items if key_score(i) is not None and key_score(i) >= min_score]
     if max_score is not None:
         items = [i for i in items if key_score(i) is not None and key_score(i) <= max_score]
+    if tag:
+        tags = await load_tags(db, [i["sample_id"] for i in items])
+        items = [i for i in items if matches(tags.get(i["sample_id"]), tag, tag_value or None)]
     if flag:
         wanted = set(flag)
         items = [i for i in items if wanted & set(i["flags"])]
@@ -281,3 +289,23 @@ async def get_sample(task_id: str, sample_id: str, db: AsyncSession = Depends(ge
                               if r.grader_id in grader_meta else 99)],
         } for g, out in zip(gens, outputs)],
     }
+
+
+# ---------------- 按标签切片 ----------------
+
+def slice_stats(per_sample: dict[str, float], tags: dict[str, dict], tag: str) -> tuple[list[dict], int]:
+    groups, omitted = group(tags, tag, list(per_sample))
+    return [{"value": v, **bootstrap_ci([per_sample[s] for s in sids])} for v, sids in groups], omitted
+
+
+@router.get("/{task_id}/slices", response_model=TaskSlices)
+async def get_slices(task_id: str, tag: str | None = None, db: AsyncSession = Depends(get_db)):
+    """按样本标签分组的总分区间。tag 不给时取标注样本最多的标签；没有任何标签时 slices 为空。"""
+    task = await _get_task(db, task_id)
+    per_sample = (await load_task_scores(db, task))["per_sample"]
+    tags = await load_tags(db, per_sample)
+    keys = tag_keys(tags)
+    if tag is None and keys:
+        tag = keys[0]["key"]
+    slices, omitted = (await asyncio.to_thread(slice_stats, per_sample, tags, tag)) if tag else ([], 0)
+    return {"tags": keys, "tag": tag, "slices": slices, "omitted_values": omitted}

@@ -206,6 +206,26 @@ class BaselineCheck(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
+class AutoGateRun(Base):
+    """任务完成后自动门禁的执行记录：一个任务一行。
+
+    建任务时写入 pending；Worker 用条件 UPDATE 抢占为 running（同一时刻只有一个执行者），
+    结束时写 done（关联检查记录）或 skipped（写明原因）。running 停留太久视为执行者已挂，
+    可被补漏任务重新抢占。
+    """
+
+    __tablename__ = "auto_gate_runs"
+
+    task_id: Mapped[str] = mapped_column(ForeignKey("eval_tasks.id"), primary_key=True)
+    baseline_id: Mapped[str] = mapped_column(String(32))  # 不加外键：基线删除后仍要能写「跳过」
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    check_id: Mapped[str | None] = mapped_column(ForeignKey("baseline_checks.id"), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class User(Base):
     """平台用户：控制台登录与审批身份（两人审批的提案人/复核人取自登录身份）。
 

@@ -20,6 +20,11 @@ export type Baseline = Schemas["BaselineView"];
 export type Proposal = Schemas["Proposal"];
 export type ApprovalRecord = Schemas["ApprovalRecord"];
 export type GateCheck = Schemas["GateCheck"];
+export type TagKey = Schemas["TagKey"];
+export type SliceView = Schemas["SliceView"];
+export type CompareSlice = Schemas["CompareSlice"];
+export type GraderItem = Schemas["GraderItem"];
+export type EvalTaskCreate = Schemas["EvalTaskCreate"];
 
 const ACTIVE: TaskStatus[] = ["pending", "running"];
 export const isActive = (s: TaskStatus) => ACTIVE.includes(s);
@@ -77,6 +82,8 @@ export interface SampleQuery {
   max_score?: number;
   flag?: SampleFlag[];
   grader_id?: string;
+  tag?: string;
+  tag_value?: string;
   offset: number;
   limit: number;
 }
@@ -204,11 +211,12 @@ export function useBaselines() {
   return useQuery({ queryKey: ["baselines"], queryFn: () => unwrap(api.GET("/api/v1/baselines")) });
 }
 
-export function useBaseline(id: string) {
+export function useBaseline(id: string, enabled = true) {
   return useQuery({
     queryKey: ["baselines", id],
     queryFn: () =>
       unwrap(api.GET("/api/v1/baselines/{baseline_id}", { params: { path: { baseline_id: id } } })),
+    enabled,
   });
 }
 
@@ -274,5 +282,104 @@ export function useRunGateCheck(id: string) {
         api.POST("/api/v1/baselines/{baseline_id}/check", { params: { path: { baseline_id: id } }, body }),
       ),
     onSuccess: refresh,
+  });
+}
+
+// ---------------- 按标签切片 ----------------
+
+export function useTaskSlices(taskId: string, tag: string | undefined) {
+  return useQuery({
+    queryKey: ["slices", taskId, tag ?? null],
+    queryFn: () =>
+      unwrap(
+        api.GET("/api/v1/eval-tasks/{task_id}/slices", {
+          params: { path: { task_id: taskId }, query: tag ? { tag } : {} },
+        }),
+      ),
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useCompareSlices(taskIds: string[], tag: string | undefined, vs: string | undefined) {
+  return useQuery({
+    queryKey: ["compare-slices", taskIds, tag ?? null, vs ?? null],
+    queryFn: () =>
+      unwrap(
+        api.GET("/api/v1/compare/slices", {
+          params: { query: { task_ids: taskIds.join(","), ...(tag ? { tag } : {}), ...(vs ? { vs } : {}) } },
+        }),
+      ),
+    enabled: taskIds.length >= 2,
+    staleTime: 60_000,
+    placeholderData: (prev, prevQuery) =>
+      (prevQuery?.queryKey[1] as string[] | undefined)?.join() === taskIds.join() ? prev : undefined,
+  });
+}
+
+// ---------------- 自动门禁 ----------------
+
+export type AutoGate = Schemas["AutoGateView"];
+
+export function useTaskAutoGate(taskId: string, enabled: boolean, taskDone: boolean) {
+  return useQuery({
+    queryKey: ["auto-gate", taskId, taskDone],
+    queryFn: () =>
+      unwrap(api.GET("/api/v1/eval-tasks/{task_id}/auto-gate", { params: { path: { task_id: taskId } } })),
+    enabled,
+    // 任务完成后 Worker 异步检查；没出结论前每 5 秒看一次（漏掉的会被定时补漏重新执行）
+    refetchInterval: (q) => {
+      const st = q.state.data?.status;
+      return taskDone &&
+        (st === "pending" || st === "running" || !q.state.data) &&
+        q.state.dataUpdateCount < 120
+        ? 5000
+        : false;
+    },
+  });
+}
+
+// ---------------- 新建任务 ----------------
+
+export function useDatasets() {
+  return useQuery({ queryKey: ["datasets"], queryFn: () => unwrap(api.GET("/api/v1/datasets")) });
+}
+
+export function useVersions(datasetId: string | undefined) {
+  return useQuery({
+    queryKey: ["datasets", datasetId, "versions"],
+    queryFn: () =>
+      unwrap(
+        api.GET("/api/v1/datasets/{dataset_id}/versions", {
+          params: { path: { dataset_id: datasetId ?? "" } },
+        }),
+      ),
+    enabled: !!datasetId,
+  });
+}
+
+export function useEndpoints() {
+  return useQuery({ queryKey: ["endpoints"], queryFn: () => unwrap(api.GET("/api/v1/model-endpoints")) });
+}
+
+export function useGraders() {
+  return useQuery({ queryKey: ["graders"], queryFn: () => unwrap(api.GET("/api/v1/graders")) });
+}
+
+export function useTierInfo() {
+  return useQuery({
+    queryKey: ["tiers"],
+    queryFn: () => unwrap(api.GET("/api/v1/settings/tiers")),
+    staleTime: Infinity,
+  });
+}
+
+/** idemKey 每次打开表单生成一次：网络抖动导致的重复提交只会建出一个任务 */
+export function useCreateTask() {
+  const invalidate = useInvalidateTasks();
+  return useMutation({
+    mutationFn: ({ body, idemKey }: { body: EvalTaskCreate; idemKey: string }) =>
+      unwrap(api.POST("/api/v1/eval-tasks", { body, params: { header: { "idempotency-key": idemKey } } })),
+    onSuccess: () => invalidate(),
   });
 }

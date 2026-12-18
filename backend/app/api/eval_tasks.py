@@ -35,11 +35,12 @@ def _task_view(t: EvalTask, overall: dict | None = None) -> dict:
                          "version": g["version"], "weight": g.get("weight", 1.0)}
                         for g in snap.get("graders", [])],
             "overall": overall,
+            "gate_baseline_id": snap.get("gate_baseline_id"),
             "created_at": t.created_at.isoformat() if t.created_at else None,
             "finished_at": t.finished_at.isoformat() if t.finished_at else None}
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, response_model=TaskView)
 async def create_task(req: EvalTaskCreate, idempotency_key: str | None = Header(default=None),
                       db: AsyncSession = Depends(get_db)):
     task = await task_service.create_task(db, req, idempotency_key)
@@ -120,7 +121,7 @@ async def clone_task(task_id: str, endpoint_id: str | None = None, db: AsyncSess
     return _task_view(task)
 
 
-@router.post("/{task_id}:rescore", status_code=201)
+@router.post("/{task_id}:rescore", status_code=201, response_model=TaskView)
 async def rescore_task(task_id: str, req: RescoreRequest, db: AsyncSession = Depends(get_db)):
     """仅重跑评分阶段：复用已落盘原始输出，零重复推理。"""
     task = await task_service.rescore_task(db, task_id, req.graders, req.judge_endpoint_id)
